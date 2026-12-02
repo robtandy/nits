@@ -7,6 +7,7 @@ from pathlib import Path
 
 from starlette.testclient import TestClient
 
+from nits.cli import build_parser
 from nits.server import create_app, inject_overlay_script
 from nits.stt import TranscriptResult, Transcriber
 
@@ -43,7 +44,7 @@ def test_server_serves_html_and_assets(tmp_path: Path):
     css_file = tmp_path / "style.css"
     css_file.write_text("h1 { color: red; }", encoding="utf-8")
 
-    issues_dir = tmp_path / "issues"
+    issues_dir = tmp_path / "nits-found"
     app = create_app(
         target=html_file,
         issues_dir=issues_dir,
@@ -84,7 +85,7 @@ def test_server_serves_html_and_assets(tmp_path: Path):
 def test_server_post_issue_with_audio_and_regions(tmp_path: Path):
     html_file = tmp_path / "index.html"
     html_file.write_text("<html><body><button id='cta'>Buy</button></body></html>", encoding="utf-8")
-    issues_dir = tmp_path / "issues"
+    issues_dir = tmp_path / "nits-found"
 
     app = create_app(
         target=html_file,
@@ -130,11 +131,13 @@ def test_server_post_issue_with_audio_and_regions(tmp_path: Path):
     assert resp.status_code == 201
     body = resp.json()
     assert body["ok"] is True
+    assert body["dirName"] == "nits-found"
     assert body["issueCount"] == 1
     assert len(body["transcripts"]) == 2
 
     issue_dir = Path(body["dir"])
     assert issue_dir.parent == issues_dir
+    assert (issues_dir / "README.md").is_file()
     assert (issue_dir / "screenshot.png").read_bytes() == b"\x89PNG\r\n\x1a\npayload"
     assert (issue_dir / "audio-overall.wav").is_file()
     assert (issue_dir / "audio-region-1.wav").is_file()
@@ -179,3 +182,8 @@ def test_server_validation_errors(tmp_path: Path):
         files={"screenshot": ("shot.png", b"\x89PNG", "image/png")},
     )
     assert r3.status_code == 400
+
+
+def test_cli_default_issues_dir():
+    args = build_parser().parse_args(["index.html"])
+    assert args.issues_dir == Path("nits-found")

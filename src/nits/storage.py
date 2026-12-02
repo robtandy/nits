@@ -1,4 +1,4 @@
-"""Atomic persistence for captured issues in `issues/<id>/`."""
+"""Atomic persistence for captured issues in `nits-found/<id>/`."""
 
 from __future__ import annotations
 
@@ -16,6 +16,47 @@ from .stt import Transcriber
 
 _SEQ_RE = re.compile(r"^(\d+)-")
 _ALLOC_LOCK = threading.Lock()
+
+ISSUES_DIR_README = """# nits-found
+
+This directory was created by **[nits](https://github.com/robtandy/nits)**, a local HTML debug overlay for capturing visual feedback and voice notes on a webpage.
+
+## Directory layout
+
+Each numbered subdirectory is one captured issue, sorted chronologically:
+
+```text
+nits-found/
+├── README.md                  # This file
+├── 001-YYYYMMDD-HHMMSS/
+│   ├── issue.md               # Start here: summary, transcripts, typed notes, DOM selectors
+│   ├── issue.json             # Structured metadata (coordinates, bounds, DOM hints, STT info)
+│   ├── screenshot.png         # Viewport screenshot with numbered red lassos (1, 2, ...)
+│   ├── audio-overall.wav      # Optional overall voice recording
+│   └── audio-region-1.wav     # Optional per-lasso voice recording(s)
+└── 002-YYYYMMDD-HHMMSS/
+    └── ...
+```
+
+## How to interpret this directory (for coding agents)
+
+1. **Read `issue.md` first** inside each `NNN-*/` folder. It lists:
+   - The **target HTML file** and page URL/viewport/scroll position.
+   - Any **Overall Note** (voice transcript transcribed locally via `whisper.cpp`, plus any typed note).
+   - Numbered **`### Region N`** entries corresponding to each lasso drawn on the page, including its voice transcript, typed note, viewport/page bounding box, and sampled **Elements under lasso** (CSS selectors and text snippets).
+2. **Inspect `screenshot.png`** alongside `issue.md`. Each red lasso on the screenshot has a numbered circle (`1`, `2`, `3`, …) that maps directly to `### Region 1`, `### Region 2`, `### Region 3`, etc.
+3. **Use `issue.json`** if you need exact stroke coordinates, bounding rectangles, or full DOM hint metadata.
+4. **Ignore `.wav` files** unless a transcript appears garbled or failed transcription.
+5. **Apply the requested edits** to the target HTML/CSS/JS files referenced in `issue.md` and report what was changed for each issue ID.
+"""
+
+
+def ensure_issues_readme(issues_dir: Path) -> Path:
+    """Ensure `README.md` explaining the directory layout exists inside `issues_dir`."""
+    readme_path = issues_dir / "README.md"
+    if not readme_path.exists():
+        readme_path.write_text(ISSUES_DIR_README, encoding="utf-8")
+    return readme_path
 
 
 def extension_for_mime(mime: str, fallback: str) -> str:
@@ -215,6 +256,7 @@ def save_issue(
     `region_audios` maps `region_id` (or `str(number)`) -> `(data_bytes, mime, original_filename)`.
     """
     issues_dir.mkdir(parents=True, exist_ok=True)
+    ensure_issues_readme(issues_dir)
     now = datetime.now(timezone.utc)
 
     with _ALLOC_LOCK:

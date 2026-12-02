@@ -1157,7 +1157,7 @@
       lockScroll(false);
       render();
       refreshHealth();
-      showToast(`Saved issues/${result.id}${preview}`, false, 3600);
+      showToast(`Saved ${result.dirName || 'nits-found'}/${result.id}${preview}`, false, 3600);
     } catch (err) {
       host.style.visibility = '';
       state.submitting = false;

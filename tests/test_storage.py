@@ -26,7 +26,7 @@ class FakeTranscriber(Transcriber):
 
 
 def test_save_issue_creates_numbered_subdirs_and_markdown(tmp_path: Path):
-    issues_dir = tmp_path / "issues"
+    issues_dir = tmp_path / "nits-found"
     target = tmp_path / "demo.html"
     target.write_text("<html><body>Hello</body></html>", encoding="utf-8")
 
@@ -77,6 +77,11 @@ def test_save_issue_creates_numbered_subdirs_and_markdown(tmp_path: Path):
     )
 
     assert dir1.name.startswith("001-")
+    assert (issues_dir / "README.md").is_file()
+    readme_text = (issues_dir / "README.md").read_text(encoding="utf-8")
+    assert "nits-found" in readme_text
+    assert "issue.md" in readme_text
+    assert "screenshot.png" in readme_text
     assert (dir1 / "screenshot.png").is_file()
     assert (dir1 / "audio-overall.wav").is_file()
     assert (dir1 / "audio-region-1.wav").is_file()

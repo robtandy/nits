@@ -18,6 +18,7 @@ from .server import _resolve_target, create_app
 from .stt import Transcriber
 
 DEFAULT_PORT = 8765
+DEFAULT_ISSUES_DIR = Path("nits-found")
 
 
 def _pick_port(host: str, preferred: int | None) -> int:
@@ -81,8 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--issues-dir",
         type=Path,
-        default=Path("issues"),
-        help="Directory where per-issue subdirectories are saved (default: ./issues).",
+        default=DEFAULT_ISSUES_DIR,
+        help="Directory where per-issue subdirectories are saved (default: ./nits-found).",
     )
     parser.add_argument(
         "-m",

@@ -231,6 +231,7 @@ def create_app(
                 "ok": True,
                 "id": record["id"],
                 "dir": str(final_dir),
+                "dirName": issues_dir.name,
                 "issueCount": len(list_issues(issues_dir)),
                 "transcripts": transcripts,
             },
