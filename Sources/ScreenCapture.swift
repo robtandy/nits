@@ -14,21 +14,29 @@ enum ScreenCapture {
     enum CaptureError: LocalizedError {
         case permissionRequired
         case displayNotFound
+        case captureFailed(String)
         case renderFailed
         case encodingFailed
 
         var errorDescription: String? {
             switch self {
             case .permissionRequired:
-                return "Screen Recording permission is required. Enable Nits in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch Nits."
+                return "Screen Recording permission is required (or stale after a rebuild). If Nits is already enabled in System Settings, run `tccutil reset ScreenCapture com.robtandy.Nits` in Terminal and relaunch Nits."
             case .displayNotFound:
                 return "Could not find the target display to capture."
+            case .captureFailed(let detail):
+                return "Screen capture failed: \(detail)"
             case .renderFailed:
                 return "Failed to composite annotation onto the captured screenshot."
             case .encodingFailed:
                 return "Failed to encode screenshot as PNG."
             }
         }
+    }
+
+    private static func isPermissionDenied(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == SCStreamErrorDomain && ns.code == SCStreamError.Code.userDeclined.rawValue
     }
 
     struct MarkCaptureOutput {
@@ -54,7 +62,10 @@ enum ScreenCapture {
         do {
             shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         } catch {
-            throw CaptureError.permissionRequired
+            if isPermissionDenied(error) {
+                throw CaptureError.permissionRequired
+            }
+            throw CaptureError.captureFailed(error.localizedDescription)
         }
 
         let displayID = screen.displayID
@@ -110,13 +121,18 @@ enum ScreenCapture {
             windowTitle = topWin.title
         }
 
-        // Display-local top-left sourceRect for ScreenCaptureKit
-        let sourceRect = CGRect(
+        // Display-local top-left sourceRect for ScreenCaptureKit (clamped & integral)
+        let rawSourceRect = CGRect(
             x: captureFrameCG.minX - display.frame.minX,
             y: captureFrameCG.minY - display.frame.minY,
             width: captureFrameCG.width,
             height: captureFrameCG.height
-        )
+        ).integral
+        let displayBounds = CGRect(origin: .zero, size: display.frame.size)
+        let sourceRect = rawSourceRect.intersection(displayBounds)
+        guard !sourceRect.isNull && sourceRect.width >= 1 && sourceRect.height >= 1 else {
+            throw CaptureError.captureFailed("Target capture rect is empty.")
+        }
 
         let excludedApps = shareable.applications.filter { $0.processID == myPID }
         let filter = SCContentFilter(
@@ -127,8 +143,8 @@ enum ScreenCapture {
 
         let config = SCStreamConfiguration()
         config.sourceRect = sourceRect
-        config.width = max(1, Int(round(sourceRect.width * scale)))
-        config.height = max(1, Int(round(sourceRect.height * scale)))
+        config.width = max(2, Int(round(sourceRect.width * scale)))
+        config.height = max(2, Int(round(sourceRect.height * scale)))
         config.showsCursor = false
         config.capturesAudio = false
 
@@ -139,20 +155,24 @@ enum ScreenCapture {
                 configuration: config
             )
         } catch {
-            throw CaptureError.permissionRequired
+            if isPermissionDenied(error) {
+                throw CaptureError.permissionRequired
+            }
+            throw CaptureError.captureFailed(error.localizedDescription)
         }
 
         // Map global CG stroke points into capture-local bottom-left-origin points (matches CGContext)
+        let clampedOriginCG = CGPoint(x: display.frame.minX + sourceRect.minX, y: display.frame.minY + sourceRect.minY)
         let localPoints: [CGPoint] = cgPoints.map { p in
-            let lx = p.x - captureFrameCG.minX
-            let lyTop = p.y - captureFrameCG.minY
-            return CGPoint(x: lx, y: captureFrameCG.height - lyTop)
+            let lx = p.x - clampedOriginCG.x
+            let lyTop = p.y - clampedOriginCG.y
+            return CGPoint(x: lx, y: sourceRect.height - lyTop)
         }
 
         return MarkCaptureOutput(
             rawImage: rawImage,
             localPoints: localPoints,
-            captureSizePoints: captureFrameCG.size,
+            captureSizePoints: sourceRect.size,
             actualScope: actualScope,
             appName: appName,
             bundleIdentifier: bundleIdentifier,

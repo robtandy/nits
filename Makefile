@@ -20,7 +20,7 @@ APP   := $(BUILD)/$(APP_NAME).app
 SRCS  := $(wildcard Sources/*.swift)
 ARCH  := $(shell uname -m)
 
-.PHONY: all app universal release install clean smoke selftest
+.PHONY: all app universal release install reset-perms clean smoke selftest
 
 all: app
 
@@ -55,6 +55,8 @@ release: universal
 	@echo "Release artifact in $(DIST)/"
 
 install: app
+	@-osascript -e 'tell application "Nits" to quit' 2>/dev/null || true
+	@sleep 0.2
 	@if ditto $(APP) /Applications/$(APP_NAME).app 2>/dev/null; then \
 		echo "Installed: /Applications/$(APP_NAME).app"; \
 	else \
@@ -62,6 +64,9 @@ install: app
 		ditto $(APP) ~/Applications/$(APP_NAME).app; \
 		echo "Installed: ~/Applications/$(APP_NAME).app"; \
 	fi
+
+reset-perms:
+	tccutil reset ScreenCapture $(BUNDLE_ID)
 
 smoke: app
 	$(APP)/Contents/MacOS/$(APP_NAME) --smoke
