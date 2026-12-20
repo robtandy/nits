@@ -28,11 +28,11 @@ make smoke      # launch-and-quit smoke test
 2. Press a global hotkey from any app (both customizable in the main window):
    - **`⌘⇧-`** — **Lasso** (red freehand lasso)
    - **`⌘⇧H`** — **Highlight** (coarse yellow text highlighter)
-3. Drag to draw a lasso or highlight. Each stroke **captures its own screenshot immediately** (the target **Window** by default, or **Desktop** via the Control Bar dropdown) and adds it to the current nit.
-4. Pick a **quick default message** (e.g. `"Delete this."`, `"Fix typo"`, `"Rewrite / tighten"`, `"Fix layout"`, `"Make clearer"` — customizable in the main window), record an on-device voice note, or type a custom note.
-   - Set **Default:** in the Control Bar to auto-stamp every new lasso/highlight without popping up the note editor.
-5. Scroll, switch tabs, or switch apps — the **Control Bar stays floating on top** until you click **Save Nit**.
-   - Click **`N Lassos · M Highlights ▾`** in the Control Bar to inspect the inventory list, click any mark to preview its annotated screenshot, edit its note/voice memo, or delete it.
+3. Drag to draw a lasso or highlight. Each stroke **captures its own screenshot immediately** (the target **Window** by default, or **Desktop** via the dropdown) and appends it downward into the current nit's list inside the single Nits window.
+4. Pick a **quick default message** (e.g. `"Delete this."`, `"Fix typo"`, `"Rewrite / tighten"`, `"Fix layout"`, `"Make clearer"` — customizable under **Settings & Saved Nits**), record an on-device voice note, or type a custom note.
+   - Set **Default:** to auto-stamp every new lasso/highlight without popping up the note editor.
+5. Scroll, switch tabs, or switch apps — the **Nits window floats on top** until you click **Save Nit** (or **Discard**).
+   - Click any mark in the list to extend a **right-side screenshot preview drawer** with **Edit Note / Voice**, **Delete Mark**, and a **`«`** button to collapse the drawer.
 6. Click **Save Nit** to write the nit into `nits-found/` and auto-copy the folder path to your clipboard (or use **Copy Folder Path** / **Copy Latest Nit** anytime).
 
 ## Output (`nits-found/`)

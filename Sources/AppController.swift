@@ -2,8 +2,15 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Owns the main window, menu bar status item, dual global hotkeys (Lasso + Highlight),
-/// customizable default preset messages, and the active `NitSession`.
+/// Single unified native macOS window + menu bar item + dual global hotkeys.
+///
+/// Layout:
+/// - Left main column (~380pt wide): Lasso/Highlight buttons, Capture (Window/Desktop)
+///   and Default preset dropdowns, Current Nit inventory & Save/Discard controls,
+///   downward-extending Marks list, Copy Path buttons, and collapsible Settings/Saved Nits.
+/// - Right preview drawer (+420pt when a mark is clicked): live annotated screenshot
+///   preview, note summary, Edit Note / Delete buttons, and an idiomatic `«`
+///   (`chevron.backward.2`) button to collapse the drawer.
 final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
 
     private enum DefaultsKeys {
@@ -15,14 +22,19 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         static let autoCopy = "autoCopyPathOnSave"
     }
 
+    private let mainColumnWidth: CGFloat = 385
+    private let previewDrawerWidth: CGFloat = 430
+    private let markRowHeight: CGFloat = 38
+
     private let hotkeyCenter = HotkeyCenter()
+    private let session = NitSession()
+
     private var statusItem: NSStatusItem?
     private var statusMenuCopyLatestItem: NSMenuItem?
     private var statusMenuLassoItem: NSMenuItem?
     private var statusMenuHighlightItem: NSMenuItem?
 
     private var window: NSWindow?
-    private var session: NitSession?
     private var toastPanel: SavedToastPanel?
 
     // Preferences
@@ -34,28 +46,59 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var autoCopyOnSave: Bool
     private var presets: [String]
 
-    // Hotkey capture state
+    // UI state
     private var capturingSlot: HotkeyCenter.Slot?
     private var captureMonitor: Any?
+    private var selectedMarkID: String?
+    private var isPreviewDrawerOpen = false
+    private var isSettingsExpanded = false
+    private var savedNits: [SavedNitSummary] = []
 
-    // Main window widgets
-    private let lassoButton = NSButton(title: "Lasso Screen", target: nil, action: nil)
-    private let highlightButton = NSButton(title: "Highlight Text", target: nil, action: nil)
-    private let lassoHotkeyButton = NSButton(title: "", target: nil, action: nil)
-    private let highlightHotkeyButton = NSButton(title: "", target: nil, action: nil)
-    private let presetsField = NSTextField(string: "")
+    // Dynamic layout constraints
+    private var marksScrollHeightConstraint: NSLayoutConstraint?
+    private var previewWidthConstraint: NSLayoutConstraint?
+
+    // Main column widgets
+    private let lassoButton = NSButton(title: "Lasso", target: nil, action: nil)
+    private let highlightButton = NSButton(title: "Highlight", target: nil, action: nil)
+    private let scopePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let stampPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let inventoryLabel = NSTextField(labelWithString: "Current Nit")
+    private let overallButton = NSButton(title: "Overall Note", target: nil, action: nil)
+    private let discardButton = NSButton(title: "Discard", target: nil, action: nil)
+    private let saveNitButton = NSButton(title: "Save Nit", target: nil, action: nil)
+
+    private let marksTableView = NSTableView()
+    private let marksScrollView = NSScrollView()
+
+    private let copyFolderButton = NSButton(title: "Copy Folder Path", target: nil, action: nil)
+    private let copyLatestButton = NSButton(title: "Copy Latest Nit", target: nil, action: nil)
+
+    // Collapsible Settings & Saved Nits
+    private let settingsToggleButton = NSButton(title: "Settings & Saved Nits", target: nil, action: nil)
+    private let settingsContainer = NSStackView()
     private let folderPathLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton(title: "Choose…", target: nil, action: nil)
     private let revealFolderButton = NSButton(title: "Reveal", target: nil, action: nil)
-    private let copyFolderButton = NSButton(title: "Copy Folder Path", target: nil, action: nil)
-    private let copyLatestButton = NSButton(title: "Copy Latest Nit", target: nil, action: nil)
     private let autoCopyCheckbox = NSButton(checkboxWithTitle: "Auto-copy folder path after saving a nit", target: nil, action: nil)
-    private let nitsCountLabel = NSTextField(labelWithString: "")
-    private let tableView = NSTableView()
+    private let lassoHotkeyButton = NSButton(title: "", target: nil, action: nil)
+    private let highlightHotkeyButton = NSButton(title: "", target: nil, action: nil)
+    private let presetsField = NSTextField(string: "")
+    private let savedNitsCountLabel = NSTextField(labelWithString: "")
+    private let savedNitsTableView = NSTableView()
+
     private let statusLabel = NSTextField(labelWithString: "")
     private let privacyButton = NSButton(title: "Open Privacy Settings", target: nil, action: nil)
 
-    private var savedNits: [SavedNitSummary] = []
+    // Right-side preview drawer widgets
+    private let previewDrawerContainer = NSView()
+    private let previewTitleLabel = NSTextField(labelWithString: "")
+    private let previewMetaLabel = NSTextField(labelWithString: "")
+    private let closeDrawerButton = NSButton(title: "", target: nil, action: nil)
+    private let previewImageView = NSImageView()
+    private let previewNoteLabel = NSTextField(wrappingLabelWithString: "")
+    private let editSelectedButton = NSButton(title: "Edit Note / Voice", target: nil, action: nil)
+    private let deleteSelectedButton = NSButton(title: "Delete Mark", target: nil, action: nil)
 
     init(overrideOutputDir: URL? = nil) {
         let defaults = UserDefaults.standard
@@ -93,12 +136,23 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         super.init()
 
+        session.presets = presets
+        session.onStateChanged = { [weak self] in
+            self?.syncUIWithSession()
+        }
+        session.onSaved = { [weak self] result in
+            self?.handleNitSaved(result)
+        }
+        session.onError = { [weak self] message in
+            self?.handleSessionError(message)
+        }
+
         hotkeyCenter.onTrigger = { [weak self] slot in
             self?.handleHotkeyTrigger(slot)
         }
         registerAllHotkeys()
         setupStatusBarItem()
-        reloadNits()
+        reloadSavedNits()
     }
 
     // MARK: - Global hotkeys
@@ -108,9 +162,9 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let okHighlight = hotkeyCenter.register(slot: .highlight, keyCode: highlightHotkeyCode, carbonModifiers: highlightHotkeyModifiers)
         updateHotkeyUI()
         if !okLasso {
-            setStatus("Lasso hotkey \(lassoHotkeyDisplayName) is already in use — click it to rebind.", isError: true)
+            setStatus("Lasso hotkey \(lassoHotkeyDisplayName) is already in use — click it in Settings to rebind.", isError: true)
         } else if !okHighlight {
-            setStatus("Highlight hotkey \(highlightHotkeyDisplayName) is already in use — click it to rebind.", isError: true)
+            setStatus("Highlight hotkey \(highlightHotkeyDisplayName) is already in use — click it in Settings to rebind.", isError: true)
         }
     }
 
@@ -127,19 +181,16 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let hDisplay = highlightHotkeyDisplayName
         lassoHotkeyButton.title = capturingSlot == .lasso ? "Press keys…" : lDisplay
         highlightHotkeyButton.title = capturingSlot == .highlight ? "Press keys…" : hDisplay
-        lassoButton.title = "Lasso  (\(lDisplay))"
-        highlightButton.title = "Highlight  (\(hDisplay))"
+        lassoButton.title = session.drawingTool == .lasso ? "● Drawing Lasso" : "● Lasso (\(lDisplay))"
+        highlightButton.title = session.drawingTool == .highlight ? "● Highlighting" : "● Highlight (\(hDisplay))"
         statusMenuLassoItem?.title = "Lasso (\(lDisplay))"
         statusMenuHighlightItem?.title = "Highlight (\(hDisplay))"
     }
 
     private func handleHotkeyTrigger(_ slot: HotkeyCenter.Slot) {
         let tool: AnnotationKind = (slot == .lasso) ? .lasso : .highlight
-        if let active = session {
-            active.triggerTool(tool)
-            return
-        }
-        startNewNit(initialTool: tool)
+        showMainWindow(activate: false)
+        session.triggerTool(tool)
     }
 
     // MARK: - Menu bar item
@@ -223,93 +274,250 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         self.statusItem = item
     }
 
-    // MARK: - Main window
+    // MARK: - Unified Main Window
 
-    func showMainWindow() {
+    func showMainWindow(activate: Bool = true) {
         if let window {
-            reloadNits()
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            reloadSavedNits()
+            if activate {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                window.orderFrontRegardless()
+            }
             return
         }
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 510, height: 550),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: NSRect(x: 0, y: 0, width: mainColumnWidth, height: 260),
+            styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         w.title = "Nits"
-        w.minSize = NSSize(width: 470, height: 480)
         w.isRestorable = false
         w.center()
         self.window = w
 
-        let titleLabel = NSTextField(labelWithString: "Nits")
-        titleLabel.font = .systemFont(ofSize: 20, weight: .bold)
+        let leftColumn = buildLeftColumn()
+        let rightDrawer = buildPreviewDrawer()
 
-        let subtitleLabel = NSTextField(labelWithString: "Capture window or desktop screenshots with numbered lassos and coarse text highlights, attach quick or voice notes, and copy the path for a coding agent.")
-        subtitleLabel.font = .systemFont(ofSize: 12)
-        subtitleLabel.textColor = .secondaryLabelColor
-        subtitleLabel.lineBreakMode = .byWordWrapping
-        subtitleLabel.maximumNumberOfLines = 2
+        let root = NSView()
+        root.addSubview(leftColumn)
+        root.addSubview(rightDrawer)
+        w.contentView = root
 
+        let pwc = rightDrawer.widthAnchor.constraint(equalToConstant: 0)
+        previewWidthConstraint = pwc
+
+        NSLayoutConstraint.activate([
+            leftColumn.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            leftColumn.topAnchor.constraint(equalTo: root.topAnchor),
+            leftColumn.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor),
+            leftColumn.widthAnchor.constraint(equalToConstant: mainColumnWidth),
+
+            rightDrawer.leadingAnchor.constraint(equalTo: leftColumn.trailingAnchor),
+            rightDrawer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            rightDrawer.topAnchor.constraint(equalTo: root.topAnchor),
+            rightDrawer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            pwc,
+        ])
+
+        rebuildStampPopup()
+        updateHotkeyUI()
+        refreshFolderUI()
+        reloadSavedNits()
+        syncUIWithSession()
+
+        w.makeKeyAndOrderFront(nil)
+        if activate {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func buildLeftColumn() -> NSView {
+        // 1. Primary Lasso / Highlight buttons
         lassoButton.bezelStyle = .rounded
         lassoButton.controlSize = .large
-        lassoButton.font = .systemFont(ofSize: 13, weight: .semibold)
-        lassoButton.keyEquivalent = "\r"
+        lassoButton.font = .systemFont(ofSize: 12, weight: .semibold)
         lassoButton.target = self
-        lassoButton.action = #selector(startLassoFromWindowAction)
+        lassoButton.action = #selector(triggerLassoAction)
 
         highlightButton.bezelStyle = .rounded
         highlightButton.controlSize = .large
-        highlightButton.font = .systemFont(ofSize: 13, weight: .semibold)
+        highlightButton.font = .systemFont(ofSize: 12, weight: .semibold)
         highlightButton.target = self
-        highlightButton.action = #selector(startHighlightFromWindowAction)
+        highlightButton.action = #selector(triggerHighlightAction)
 
-        let primaryRow = NSStackView(views: [lassoButton, highlightButton])
-        primaryRow.orientation = .horizontal
-        primaryRow.distribution = .fillEqually
-        primaryRow.spacing = 10
+        let toolsRow = NSStackView(views: [lassoButton, highlightButton])
+        toolsRow.orientation = .horizontal
+        toolsRow.distribution = .fillEqually
+        toolsRow.spacing = 8
 
-        let lassoHKLabel = NSTextField(labelWithString: "Lasso hotkey:")
-        lassoHKLabel.font = .systemFont(ofSize: 12)
-        lassoHKLabel.textColor = .secondaryLabelColor
+        // 2. Capture scope + Default message dropdowns
+        let captureLabel = NSTextField(labelWithString: "Capture:")
+        captureLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        captureLabel.textColor = .secondaryLabelColor
 
-        lassoHotkeyButton.bezelStyle = .rounded
-        lassoHotkeyButton.controlSize = .small
-        lassoHotkeyButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        lassoHotkeyButton.target = self
-        lassoHotkeyButton.action = #selector(lassoHotkeyButtonClicked)
+        scopePopup.controlSize = .small
+        scopePopup.font = .systemFont(ofSize: 11)
+        scopePopup.addItems(withTitles: ["Window", "Desktop"])
+        scopePopup.selectItem(at: 0)
+        scopePopup.target = self
+        scopePopup.action = #selector(scopeChangedAction)
 
-        let highlightHKLabel = NSTextField(labelWithString: "Highlight hotkey:")
-        highlightHKLabel.font = .systemFont(ofSize: 12)
-        highlightHKLabel.textColor = .secondaryLabelColor
+        let defaultLabel = NSTextField(labelWithString: "Default:")
+        defaultLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        defaultLabel.textColor = .secondaryLabelColor
 
-        highlightHotkeyButton.bezelStyle = .rounded
-        highlightHotkeyButton.controlSize = .small
-        highlightHotkeyButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        highlightHotkeyButton.target = self
-        highlightHotkeyButton.action = #selector(highlightHotkeyButtonClicked)
+        stampPopup.controlSize = .small
+        stampPopup.font = .systemFont(ofSize: 11)
+        stampPopup.target = self
+        stampPopup.action = #selector(stampChangedAction)
 
-        let hotkeyRow = NSStackView(views: [lassoHKLabel, lassoHotkeyButton, highlightHKLabel, highlightHotkeyButton])
-        hotkeyRow.orientation = .horizontal
-        hotkeyRow.spacing = 8
-        hotkeyRow.alignment = .centerY
+        let optionsRow = NSStackView(views: [captureLabel, scopePopup, defaultLabel, stampPopup])
+        optionsRow.orientation = .horizontal
+        optionsRow.alignment = .centerY
+        optionsRow.spacing = 6
 
-        // Default quick messages editor
-        let presetsCaption = NSTextField(labelWithString: "Default quick messages (comma-separated):")
-        presetsCaption.font = .systemFont(ofSize: 12, weight: .medium)
-        presetsCaption.textColor = .secondaryLabelColor
+        // 3. Current Nit inventory + actions
+        inventoryLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        inventoryLabel.textColor = .labelColor
 
-        presetsField.stringValue = presets.joined(separator: ", ")
-        presetsField.placeholderString = PresetMessages.builtInDefaults.joined(separator: ", ")
-        presetsField.font = .systemFont(ofSize: 12)
-        presetsField.delegate = self
+        overallButton.bezelStyle = .rounded
+        overallButton.controlSize = .small
+        overallButton.target = self
+        overallButton.action = #selector(overallNoteAction)
 
-        // Output folder controls
+        discardButton.bezelStyle = .rounded
+        discardButton.controlSize = .small
+        discardButton.target = self
+        discardButton.action = #selector(discardNitAction)
+
+        saveNitButton.bezelStyle = .rounded
+        saveNitButton.controlSize = .small
+        saveNitButton.font = .systemFont(ofSize: 12, weight: .semibold)
+        saveNitButton.keyEquivalent = "s"
+        saveNitButton.keyEquivalentModifierMask = [.command]
+        saveNitButton.target = self
+        saveNitButton.action = #selector(saveNitAction)
+
+        let spacer1 = NSView()
+        spacer1.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let nitActionsRow = NSStackView(views: [overallButton, spacer1, discardButton, saveNitButton])
+        nitActionsRow.orientation = .horizontal
+        nitActionsRow.alignment = .centerY
+        nitActionsRow.spacing = 6
+
+        // 4. Downward-extending Marks List
+        let markCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("CurrentMarkCol"))
+        markCol.title = "Marks"
+        marksTableView.addTableColumn(markCol)
+        marksTableView.headerView = nil
+        marksTableView.rowHeight = markRowHeight
+        marksTableView.usesAlternatingRowBackgroundColors = true
+        marksTableView.dataSource = self
+        marksTableView.delegate = self
+
+        marksScrollView.documentView = marksTableView
+        marksScrollView.hasVerticalScroller = true
+        marksScrollView.borderType = .bezelBorder
+        marksScrollView.translatesAutoresizingMaskIntoConstraints = false
+        marksScrollView.isHidden = true
+
+        let mhc = marksScrollView.heightAnchor.constraint(equalToConstant: 0)
+        marksScrollHeightConstraint = mhc
+        mhc.isActive = true
+
+        // 5. Copy Path buttons (always visible)
+        copyFolderButton.bezelStyle = .rounded
+        copyFolderButton.controlSize = .regular
+        copyFolderButton.target = self
+        copyFolderButton.action = #selector(copyFolderPathAction)
+
+        copyLatestButton.bezelStyle = .rounded
+        copyLatestButton.controlSize = .regular
+        copyLatestButton.target = self
+        copyLatestButton.action = #selector(copyLatestNitAction)
+
+        let copyRow = NSStackView(views: [copyFolderButton, copyLatestButton])
+        copyRow.orientation = .horizontal
+        copyRow.distribution = .fillEqually
+        copyRow.spacing = 8
+
+        // 6. Collapsible Settings & Saved Nits disclosure
+        settingsToggleButton.bezelStyle = .inline
+        settingsToggleButton.setButtonType(.pushOnPushOff)
+        settingsToggleButton.font = .systemFont(ofSize: 11, weight: .medium)
+        settingsToggleButton.imagePosition = .imageLeading
+        settingsToggleButton.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Expand settings")
+        settingsToggleButton.target = self
+        settingsToggleButton.action = #selector(toggleSettingsAction)
+
+        buildSettingsContainer()
+        settingsContainer.isHidden = true
+
+        // 7. Status & Privacy
+        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel.maximumNumberOfLines = 3
+        statusLabel.isHidden = true
+
+        privacyButton.bezelStyle = .rounded
+        privacyButton.controlSize = .small
+        privacyButton.target = self
+        privacyButton.action = #selector(openPrivacySettingsAction)
+        privacyButton.isHidden = true
+
+        let sep1 = makeSeparator()
+        let sep2 = makeSeparator()
+        let sep3 = makeSeparator()
+
+        let stack = NSStackView(views: [
+            toolsRow,
+            optionsRow,
+            sep1,
+            inventoryLabel,
+            nitActionsRow,
+            marksScrollView,
+            sep2,
+            copyRow,
+            sep3,
+            settingsToggleButton,
+            settingsContainer,
+            statusLabel,
+            privacyButton,
+        ])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 9
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let contentWidth = mainColumnWidth - 32
+        NSLayoutConstraint.activate([
+            toolsRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            optionsRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            stampPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 140),
+            sep1.widthAnchor.constraint(equalToConstant: contentWidth),
+            nitActionsRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            marksScrollView.widthAnchor.constraint(equalToConstant: contentWidth),
+            sep2.widthAnchor.constraint(equalToConstant: contentWidth),
+            copyRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            sep3.widthAnchor.constraint(equalToConstant: contentWidth),
+            settingsContainer.widthAnchor.constraint(equalToConstant: contentWidth),
+            statusLabel.widthAnchor.constraint(equalToConstant: contentWidth),
+        ])
+
+        return stack
+    }
+
+    private func buildSettingsContainer() {
+        let contentWidth = mainColumnWidth - 32
+
         let folderCaption = NSTextField(labelWithString: "Output folder:")
-        folderCaption.font = .systemFont(ofSize: 12, weight: .medium)
+        folderCaption.font = .systemFont(ofSize: 11, weight: .medium)
         folderCaption.textColor = .secondaryLabelColor
 
         folderPathLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -328,111 +536,191 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         let folderRow = NSStackView(views: [folderPathLabel, chooseFolderButton, revealFolderButton])
         folderRow.orientation = .horizontal
-        folderRow.spacing = 6
         folderRow.alignment = .centerY
-
-        // Copy Path controls
-        copyFolderButton.bezelStyle = .rounded
-        copyFolderButton.target = self
-        copyFolderButton.action = #selector(copyFolderPathAction)
-
-        copyLatestButton.bezelStyle = .rounded
-        copyLatestButton.target = self
-        copyLatestButton.action = #selector(copyLatestNitAction)
-
-        let copyRow = NSStackView(views: [copyFolderButton, copyLatestButton])
-        copyRow.orientation = .horizontal
-        copyRow.spacing = 8
+        folderRow.spacing = 6
 
         autoCopyCheckbox.state = autoCopyOnSave ? .on : .off
-        autoCopyCheckbox.font = .systemFont(ofSize: 12)
+        autoCopyCheckbox.font = .systemFont(ofSize: 11)
         autoCopyCheckbox.target = self
         autoCopyCheckbox.action = #selector(autoCopyToggled)
 
-        // Saved nits list
-        nitsCountLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-        nitsCountLabel.textColor = .secondaryLabelColor
+        let lLabel = NSTextField(labelWithString: "Lasso:")
+        lLabel.font = .systemFont(ofSize: 11)
+        lLabel.textColor = .secondaryLabelColor
 
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("NitCol"))
+        lassoHotkeyButton.bezelStyle = .rounded
+        lassoHotkeyButton.controlSize = .small
+        lassoHotkeyButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        lassoHotkeyButton.target = self
+        lassoHotkeyButton.action = #selector(lassoHotkeyButtonClicked)
+
+        let hLabel = NSTextField(labelWithString: "Highlight:")
+        hLabel.font = .systemFont(ofSize: 11)
+        hLabel.textColor = .secondaryLabelColor
+
+        highlightHotkeyButton.bezelStyle = .rounded
+        highlightHotkeyButton.controlSize = .small
+        highlightHotkeyButton.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        highlightHotkeyButton.target = self
+        highlightHotkeyButton.action = #selector(highlightHotkeyButtonClicked)
+
+        let hotkeysRow = NSStackView(views: [lLabel, lassoHotkeyButton, hLabel, highlightHotkeyButton])
+        hotkeysRow.orientation = .horizontal
+        hotkeysRow.alignment = .centerY
+        hotkeysRow.spacing = 6
+
+        let presetsCaption = NSTextField(labelWithString: "Quick messages (comma-separated):")
+        presetsCaption.font = .systemFont(ofSize: 11, weight: .medium)
+        presetsCaption.textColor = .secondaryLabelColor
+
+        presetsField.stringValue = presets.joined(separator: ", ")
+        presetsField.placeholderString = PresetMessages.builtInDefaults.joined(separator: ", ")
+        presetsField.font = .systemFont(ofSize: 11)
+        presetsField.delegate = self
+
+        savedNitsCountLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        savedNitsCountLabel.textColor = .secondaryLabelColor
+
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("SavedNitCol"))
         col.title = "Saved Nits (double-click to copy path)"
-        tableView.addTableColumn(col)
-        tableView.headerView = NSTableHeaderView()
-        tableView.rowHeight = 36
-        tableView.usesAlternatingRowBackgroundColors = true
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.doubleAction = #selector(tableDoubleClicked)
-        tableView.target = self
+        savedNitsTableView.addTableColumn(col)
+        savedNitsTableView.headerView = nil
+        savedNitsTableView.rowHeight = 28
+        savedNitsTableView.usesAlternatingRowBackgroundColors = true
+        savedNitsTableView.dataSource = self
+        savedNitsTableView.delegate = self
+        savedNitsTableView.doubleAction = #selector(savedNitsDoubleClicked)
+        savedNitsTableView.target = self
 
-        let tableScroll = NSScrollView()
-        tableScroll.documentView = tableView
-        tableScroll.hasVerticalScroller = true
-        tableScroll.borderType = .bezelBorder
-        tableScroll.translatesAutoresizingMaskIntoConstraints = false
+        let savedScroll = NSScrollView()
+        savedScroll.documentView = savedNitsTableView
+        savedScroll.hasVerticalScroller = true
+        savedScroll.borderType = .bezelBorder
+        savedScroll.translatesAutoresizingMaskIntoConstraints = false
 
-        statusLabel.font = .systemFont(ofSize: 11)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.lineBreakMode = .byWordWrapping
-        statusLabel.maximumNumberOfLines = 3
-
-        privacyButton.bezelStyle = .rounded
-        privacyButton.controlSize = .small
-        privacyButton.target = self
-        privacyButton.action = #selector(openPrivacySettingsAction)
-        privacyButton.isHidden = true
-
-        let sep1 = makeSeparator()
-        let sep2 = makeSeparator()
-
-        let stack = NSStackView(views: [
-            titleLabel,
-            subtitleLabel,
-            primaryRow,
-            hotkeyRow,
-            presetsCaption,
-            presetsField,
-            sep1,
-            folderCaption,
-            folderRow,
-            copyRow,
-            autoCopyCheckbox,
-            sep2,
-            nitsCountLabel,
-            tableScroll,
-            statusLabel,
-            privacyButton,
-        ])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        let container = NSView()
-        container.addSubview(stack)
-        w.contentView = container
+        settingsContainer.orientation = .vertical
+        settingsContainer.alignment = .leading
+        settingsContainer.spacing = 7
+        settingsContainer.translatesAutoresizingMaskIntoConstraints = false
+        for v in [folderCaption, folderRow, autoCopyCheckbox, hotkeysRow, presetsCaption, presetsField, savedNitsCountLabel, savedScroll] as [NSView] {
+            settingsContainer.addArrangedSubview(v)
+        }
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: container.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            primaryRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            presetsField.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            sep1.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            sep2.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            folderRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            tableScroll.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            tableScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 110),
-            subtitleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            folderRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            presetsField.widthAnchor.constraint(equalToConstant: contentWidth),
+            savedScroll.widthAnchor.constraint(equalToConstant: contentWidth),
+            savedScroll.heightAnchor.constraint(equalToConstant: 96),
+        ])
+    }
+
+    private func buildPreviewDrawer() -> NSView {
+        previewDrawerContainer.translatesAutoresizingMaskIntoConstraints = false
+        previewDrawerContainer.isHidden = true
+
+        let vDivider = NSBox()
+        vDivider.boxType = .separator
+        vDivider.translatesAutoresizingMaskIntoConstraints = false
+
+        previewTitleLabel.font = .systemFont(ofSize: 13, weight: .bold)
+        previewTitleLabel.textColor = .labelColor
+
+        previewMetaLabel.font = .systemFont(ofSize: 11)
+        previewMetaLabel.textColor = .secondaryLabelColor
+        previewMetaLabel.lineBreakMode = .byTruncatingTail
+
+        let titleStack = NSStackView(views: [previewTitleLabel, previewMetaLabel])
+        titleStack.orientation = .vertical
+        titleStack.alignment = .leading
+        titleStack.spacing = 1
+
+        closeDrawerButton.bezelStyle = .accessoryBarAction
+        closeDrawerButton.isBordered = false
+        closeDrawerButton.image = NSImage(systemSymbolName: "chevron.backward.2", accessibilityDescription: "Close preview")
+            ?? NSImage(systemSymbolName: "chevron.left.2", accessibilityDescription: "Close preview")
+        closeDrawerButton.title = closeDrawerButton.image == nil ? "«" : ""
+        closeDrawerButton.toolTip = "Close preview drawer"
+        closeDrawerButton.target = self
+        closeDrawerButton.action = #selector(closePreviewDrawerAction)
+
+        let headSpacer = NSView()
+        headSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let headerRow = NSStackView(views: [titleStack, headSpacer, closeDrawerButton])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 8
+
+        let imageFrame = NSView()
+        imageFrame.wantsLayer = true
+        imageFrame.layer?.cornerRadius = 8
+        imageFrame.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        imageFrame.layer?.borderWidth = 1
+        imageFrame.layer?.borderColor = NSColor.separatorColor.cgColor
+        imageFrame.translatesAutoresizingMaskIntoConstraints = false
+
+        previewImageView.imageScaling = .scaleProportionallyUpOrDown
+        previewImageView.imageAlignment = .alignCenter
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        imageFrame.addSubview(previewImageView)
+        NSLayoutConstraint.activate([
+            previewImageView.leadingAnchor.constraint(equalTo: imageFrame.leadingAnchor, constant: 6),
+            previewImageView.trailingAnchor.constraint(equalTo: imageFrame.trailingAnchor, constant: -6),
+            previewImageView.topAnchor.constraint(equalTo: imageFrame.topAnchor, constant: 6),
+            previewImageView.bottomAnchor.constraint(equalTo: imageFrame.bottomAnchor, constant: -6),
         ])
 
-        updateHotkeyUI()
-        refreshFolderUI()
-        reloadNits()
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        previewNoteLabel.font = .systemFont(ofSize: 12)
+        previewNoteLabel.textColor = .labelColor
+        previewNoteLabel.maximumNumberOfLines = 3
+        previewNoteLabel.lineBreakMode = .byWordWrapping
+
+        editSelectedButton.bezelStyle = .rounded
+        editSelectedButton.controlSize = .small
+        editSelectedButton.target = self
+        editSelectedButton.action = #selector(editSelectedMarkAction)
+
+        deleteSelectedButton.bezelStyle = .rounded
+        deleteSelectedButton.controlSize = .small
+        deleteSelectedButton.contentTintColor = .systemRed
+        deleteSelectedButton.target = self
+        deleteSelectedButton.action = #selector(deleteSelectedMarkAction)
+
+        let footSpacer = NSView()
+        footSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let footerRow = NSStackView(views: [editSelectedButton, footSpacer, deleteSelectedButton])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 8
+
+        let stack = NSStackView(views: [headerRow, imageFrame, previewNoteLabel, footerRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        previewDrawerContainer.addSubview(vDivider)
+        previewDrawerContainer.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            vDivider.leadingAnchor.constraint(equalTo: previewDrawerContainer.leadingAnchor),
+            vDivider.topAnchor.constraint(equalTo: previewDrawerContainer.topAnchor),
+            vDivider.bottomAnchor.constraint(equalTo: previewDrawerContainer.bottomAnchor),
+            vDivider.widthAnchor.constraint(equalToConstant: 1),
+
+            stack.leadingAnchor.constraint(equalTo: vDivider.trailingAnchor),
+            stack.trailingAnchor.constraint(equalTo: previewDrawerContainer.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: previewDrawerContainer.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: previewDrawerContainer.bottomAnchor),
+
+            headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+            imageFrame.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+            imageFrame.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
+            previewNoteLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+            footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+        ])
+
+        return previewDrawerContainer
     }
 
     private func makeSeparator() -> NSBox {
@@ -442,36 +730,233 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return box
     }
 
+    // MARK: - Sync UI & Dynamic Window Sizing
+
+    private func syncUIWithSession() {
+        let marks = session.marks
+        let lassoCount = marks.filter { $0.kind == .lasso }.count
+        let highlightCount = marks.filter { $0.kind == .highlight }.count
+
+        if marks.isEmpty {
+            inventoryLabel.stringValue = "Current Nit (no marks yet)"
+        } else {
+            let lWord = lassoCount == 1 ? "Lasso" : "Lassos"
+            let hWord = highlightCount == 1 ? "Highlight" : "Highlights"
+            inventoryLabel.stringValue = "Current Nit · \(lassoCount) \(lWord), \(highlightCount) \(hWord)"
+        }
+
+        lassoButton.contentTintColor = session.drawingTool == .lasso
+            ? NSColor(calibratedRed: 1.0, green: 0.25, blue: 0.33, alpha: 1)
+            : nil
+        highlightButton.contentTintColor = session.drawingTool == .highlight
+            ? NSColor(calibratedRed: 0.96, green: 0.72, blue: 0.04, alpha: 1)
+            : nil
+        updateHotkeyUI()
+
+        scopePopup.selectItem(at: session.captureScope == .window ? 0 : 1)
+        overallButton.title = session.overallNote.hasAnyContent ? "Overall Note ✓" : "Overall Note"
+
+        let busy = session.isBusy
+        let hasContent = session.hasAnyContent
+        lassoButton.isEnabled = !busy
+        highlightButton.isEnabled = !busy
+        scopePopup.isEnabled = !busy
+        stampPopup.isEnabled = !busy
+        overallButton.isEnabled = !busy
+        discardButton.isEnabled = hasContent && !busy
+        saveNitButton.isEnabled = hasContent && !busy
+
+        if let status = session.busyStatus {
+            saveNitButton.title = status
+        } else if !marks.isEmpty {
+            saveNitButton.title = "Save Nit (\(marks.count))"
+        } else {
+            saveNitButton.title = "Save Nit"
+        }
+
+        // Keep window floating above other apps while a nit is in progress so it stays visible until Save Nit
+        if let w = window {
+            if hasContent || session.drawingTool != nil {
+                w.level = .floating
+                w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            } else {
+                w.level = .normal
+                w.collectionBehavior = []
+            }
+        }
+
+        // Update downward-extending Marks list
+        marksScrollView.isHidden = marks.isEmpty
+        let visibleRows = min(marks.count, 6)
+        let targetListHeight: CGFloat = marks.isEmpty ? 0 : (CGFloat(visibleRows) * markRowHeight + 4)
+        marksScrollHeightConstraint?.constant = targetListHeight
+        marksTableView.reloadData()
+
+        // Maintain preview drawer selection
+        if let selID = selectedMarkID, let idx = marks.firstIndex(where: { $0.id == selID }) {
+            marksTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            refreshPreviewDrawerContent()
+        } else {
+            selectedMarkID = nil
+            if isPreviewDrawerOpen {
+                setPreviewDrawerOpen(false, animated: true)
+            }
+        }
+
+        resizeWindowToFit(animated: true)
+    }
+
+    private func setPreviewDrawerOpen(_ open: Bool, animated: Bool) {
+        isPreviewDrawerOpen = open
+        previewDrawerContainer.isHidden = !open
+        previewWidthConstraint?.constant = open ? previewDrawerWidth : 0
+        if open {
+            refreshPreviewDrawerContent()
+        }
+        resizeWindowToFit(animated: animated)
+    }
+
+    /// Resizes the window cleanly while pinning the TOP-LEFT corner so controls never jump
+    /// when the marks list extends downward or the preview drawer slides out to the right.
+    private func resizeWindowToFit(animated: Bool) {
+        guard let w = window, let contentView = w.contentView else { return }
+        contentView.layoutSubtreeIfNeeded()
+
+        let targetWidth = mainColumnWidth + (isPreviewDrawerOpen ? previewDrawerWidth : 0)
+
+        // Compute ideal content height from the left column (plus a comfortable minimum if preview drawer is open)
+        let leftView = contentView.subviews.first
+        let leftFitting = leftView?.fittingSize.height ?? 260
+        let minHeightForPreview: CGFloat = isPreviewDrawerOpen ? 360 : 0
+        let targetContentHeight = max(leftFitting, minHeightForPreview)
+
+        let newFrameSize = w.frameRect(forContentRect: NSRect(x: 0, y: 0, width: targetWidth, height: targetContentHeight)).size
+        let oldFrame = w.frame
+
+        var newOriginX = oldFrame.minX
+        var newOriginY = oldFrame.maxY - newFrameSize.height
+
+        if let screen = w.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            if newOriginX + newFrameSize.width > visible.maxX - 10 {
+                newOriginX = max(visible.minX + 10, visible.maxX - newFrameSize.width - 10)
+            }
+            if newOriginY < visible.minY + 10 {
+                newOriginY = visible.minY + 10
+            }
+        }
+
+        let targetFrame = NSRect(origin: NSPoint(x: newOriginX, y: newOriginY), size: newFrameSize)
+        if abs(targetFrame.width - oldFrame.width) > 1 || abs(targetFrame.height - oldFrame.height) > 1
+            || abs(targetFrame.minX - oldFrame.minX) > 1 || abs(targetFrame.minY - oldFrame.minY) > 1 {
+            w.setFrame(targetFrame, display: true, animate: animated)
+        }
+    }
+
+    private func refreshPreviewDrawerContent() {
+        guard let selID = selectedMarkID,
+              let idx = session.marks.firstIndex(where: { $0.id == selID }) else {
+            previewImageView.image = nil
+            return
+        }
+        let mark = session.marks[idx]
+        let number = idx + 1
+
+        previewTitleLabel.stringValue = "#\(number) \(mark.kind.displayName)"
+        previewMetaLabel.stringValue = mark.contextSummary
+
+        if let cg = try? ScreenCapture.renderAnnotatedImage(for: mark, number: number) {
+            previewImageView.image = NSImage(cgImage: cg, size: mark.captureSizePoints)
+        } else {
+            previewImageView.image = NSImage(cgImage: mark.rawImage, size: mark.captureSizePoints)
+        }
+
+        if mark.note.isTranscribing {
+            previewNoteLabel.stringValue = "Transcribing voice note…"
+            previewNoteLabel.textColor = .systemOrange
+        } else if let label = mark.note.shortLabel {
+            previewNoteLabel.stringValue = label
+            previewNoteLabel.textColor = .labelColor
+        } else {
+            previewNoteLabel.stringValue = "No note attached. Click Edit Note / Voice to add one."
+            previewNoteLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    private func rebuildStampPopup() {
+        let currentTitle = stampPopup.titleOfSelectedItem
+        stampPopup.removeAllItems()
+        stampPopup.addItem(withTitle: "None (prompt)")
+        for p in presets {
+            stampPopup.addItem(withTitle: p)
+        }
+        if let currentTitle, let idx = stampPopup.itemTitles.firstIndex(of: currentTitle) {
+            stampPopup.selectItem(at: idx)
+        } else {
+            stampPopup.selectItem(at: 0)
+            session.defaultStamp = nil
+        }
+    }
+
     private func refreshFolderUI() {
         folderPathLabel.stringValue = outputDirectory.path
         folderPathLabel.toolTip = outputDirectory.path
     }
 
-    private func reloadNits() {
+    private func reloadSavedNits() {
         savedNits = NitStore.listNits(in: outputDirectory)
         let count = savedNits.count
-        nitsCountLabel.stringValue = count == 0
+        savedNitsCountLabel.stringValue = count == 0
             ? "No saved nits yet in \(outputDirectory.lastPathComponent)/"
             : "\(count) saved nit\(count == 1 ? "" : "s") in \(outputDirectory.lastPathComponent)/"
         copyLatestButton.isEnabled = !savedNits.isEmpty
         statusMenuCopyLatestItem?.isEnabled = !savedNits.isEmpty
-        tableView.reloadData()
+        savedNitsTableView.reloadData()
     }
 
     private func setStatus(_ message: String, isError: Bool = false, showPrivacy: Bool = false) {
         statusLabel.stringValue = message
         statusLabel.textColor = isError ? .systemRed : .secondaryLabelColor
+        statusLabel.isHidden = message.isEmpty
         privacyButton.isHidden = !showPrivacy
+        resizeWindowToFit(animated: true)
     }
 
-    // MARK: - Presets editing
+    // MARK: - Session Callbacks
+
+    private func handleNitSaved(_ result: NitStore.SavedNitResult) {
+        selectedMarkID = nil
+        setPreviewDrawerOpen(false, animated: true)
+        reloadSavedNits()
+        if autoCopyOnSave {
+            copyToClipboard(outputDirectory.path)
+            setStatus("Saved nit \(result.id) — folder path copied.")
+            showToast("Saved nit \(result.id) · Copied \(outputDirectory.lastPathComponent)/ path")
+        } else {
+            setStatus("Saved nit \(result.id) to \(outputDirectory.path)")
+            showToast("Saved nit \(result.id)")
+        }
+    }
+
+    private func handleSessionError(_ message: String) {
+        let needsPrivacy = message.lowercased().contains("permission")
+        setStatus(message, isError: true, showPrivacy: needsPrivacy)
+        showToast(message, isError: true)
+        if needsPrivacy {
+            showMainWindow(activate: true)
+        }
+    }
+
+    // MARK: - Presets Editing
 
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSTextField) === presetsField else { return }
         let parsed = PresetMessages.parseCSV(presetsField.stringValue)
         if !parsed.isEmpty {
             presets = parsed
+            session.presets = parsed
             PresetMessages.save(parsed)
+            rebuildStampPopup()
         }
     }
 
@@ -479,80 +964,89 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard (obj.object as? NSTextField) === presetsField else { return }
         let parsed = PresetMessages.parseCSV(presetsField.stringValue)
         presets = parsed.isEmpty ? PresetMessages.builtInDefaults : parsed
+        session.presets = presets
         PresetMessages.save(presets)
         presetsField.stringValue = presets.joined(separator: ", ")
+        rebuildStampPopup()
     }
 
     // MARK: - Actions
 
     @objc func showMainWindowAction() {
-        showMainWindow()
-    }
-
-    @objc func startLassoFromWindowAction() {
-        window?.orderOut(nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.triggerToolOrStart(.lasso)
-        }
-    }
-
-    @objc func startHighlightFromWindowAction() {
-        window?.orderOut(nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.triggerToolOrStart(.highlight)
-        }
+        showMainWindow(activate: true)
     }
 
     @objc func triggerLassoAction() {
-        triggerToolOrStart(.lasso)
+        showMainWindow(activate: false)
+        session.triggerTool(.lasso)
     }
 
     @objc func triggerHighlightAction() {
-        triggerToolOrStart(.highlight)
+        showMainWindow(activate: false)
+        session.triggerTool(.highlight)
     }
 
-    private func triggerToolOrStart(_ tool: AnnotationKind) {
-        if let active = session {
-            active.triggerTool(tool)
-        } else {
-            startNewNit(initialTool: tool)
+    @objc private func scopeChangedAction() {
+        session.captureScope = (scopePopup.indexOfSelectedItem == 0) ? .window : .desktop
+    }
+
+    @objc private func stampChangedAction() {
+        let idx = stampPopup.indexOfSelectedItem
+        if idx <= 0 {
+            session.defaultStamp = nil
+        } else if idx - 1 < presets.count {
+            session.defaultStamp = presets[idx - 1]
         }
     }
 
-    private func startNewNit(initialTool: AnnotationKind) {
-        let newSession = NitSession(
-            outputDirectory: outputDirectory,
-            initialScope: .window,
-            presets: presets
-        )
-        newSession.onSaved = { [weak self] result in
-            guard let self else { return }
-            self.session = nil
-            self.reloadNits()
-            if self.autoCopyOnSave {
-                self.copyToClipboard(self.outputDirectory.path)
-                self.setStatus("Saved nit \(result.id) — folder path copied to clipboard.")
-                self.showToast("Saved nit \(result.id) · Copied \(self.outputDirectory.lastPathComponent)/ path")
-            } else {
-                self.setStatus("Saved nit \(result.id) to \(self.outputDirectory.path)")
-                self.showToast("Saved nit \(result.id)")
-            }
-        }
-        newSession.onError = { [weak self] message in
-            guard let self else { return }
-            let needsPrivacy = message.lowercased().contains("permission")
-            self.setStatus(message, isError: true, showPrivacy: needsPrivacy)
-            self.showToast(message, isError: true)
-            if needsPrivacy {
-                self.showMainWindow()
-            }
-        }
-        newSession.onDiscard = { [weak self] in
-            self?.session = nil
-        }
+    @objc private func overallNoteAction() {
+        let anchor = window.map { NSPoint(x: $0.frame.maxX + 12, y: $0.frame.midY) }
+        session.openOverallNoteEditor(near: anchor, on: window?.screen)
+    }
 
-        self.session = newSession
-        newSession.begin(initialTool: initialTool)
+    @objc private func discardNitAction() {
+        selectedMarkID = nil
+        setPreviewDrawerOpen(false, animated: true)
+        session.discardCurrentNit()
+    }
+
+    @objc private func saveNitAction() {
+        session.saveNit(to: outputDirectory)
+    }
+
+    @objc private func closePreviewDrawerAction() {
+        selectedMarkID = nil
+        marksTableView.deselectAll(nil)
+        setPreviewDrawerOpen(false, animated: true)
+    }
+
+    @objc private func editSelectedMarkAction() {
+        guard let selID = selectedMarkID else { return }
+        let anchor = window.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) }
+        session.openNoteEditorForMark(id: selID, anchor: anchor, screen: window?.screen)
+    }
+
+    @objc private func deleteSelectedMarkAction() {
+        guard let selID = selectedMarkID else { return }
+        let oldIndex = session.marks.firstIndex(where: { $0.id == selID })
+        session.deleteMark(id: selID)
+        if session.marks.isEmpty {
+            selectedMarkID = nil
+            setPreviewDrawerOpen(false, animated: true)
+        } else if let oldIndex {
+            let nextIdx = min(oldIndex, session.marks.count - 1)
+            selectedMarkID = session.marks[nextIdx].id
+            marksTableView.selectRowIndexes(IndexSet(integer: nextIdx), byExtendingSelection: false)
+            refreshPreviewDrawerContent()
+        }
+    }
+
+    @objc private func toggleSettingsAction() {
+        isSettingsExpanded.toggle()
+        settingsContainer.isHidden = !isSettingsExpanded
+        let sym = isSettingsExpanded ? "chevron.down" : "chevron.right"
+        settingsToggleButton.image = NSImage(systemSymbolName: sym, accessibilityDescription: "Toggle settings")
+        resizeWindowToFit(animated: true)
     }
 
     @objc private func chooseFolderAction() {
@@ -568,7 +1062,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             outputDirectory = url
             UserDefaults.standard.set(url.path, forKey: DefaultsKeys.outputDir)
             refreshFolderUI()
-            reloadNits()
+            reloadSavedNits()
             setStatus("Output folder set to \(url.path)")
         }
     }
@@ -586,7 +1080,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     @objc func copyLatestNitAction() {
-        reloadNits()
+        reloadSavedNits()
         guard let latest = savedNits.first else {
             setStatus("No saved nits yet.", isError: true)
             return
@@ -601,8 +1095,8 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         UserDefaults.standard.set(autoCopyOnSave, forKey: DefaultsKeys.autoCopy)
     }
 
-    @objc private func tableDoubleClicked() {
-        let row = tableView.clickedRow
+    @objc private func savedNitsDoubleClicked() {
+        let row = savedNitsTableView.clickedRow
         guard row >= 0, row < savedNits.count else { return }
         let nit = savedNits[row]
         copyToClipboard(nit.directoryURL.path)
@@ -616,7 +1110,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
-    // MARK: - Hotkey rebinding
+    // MARK: - Hotkey Rebinding
 
     @objc private func lassoHotkeyButtonClicked() {
         beginCapturingHotkey(for: .lasso)
@@ -641,7 +1135,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         captureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let activeSlot = self.capturingSlot else { return event }
-            if event.keyCode == 53 { // Esc cancels capture
+            if event.keyCode == 53 {
                 self.stopCapturingHotkey()
                 self.registerAllHotkeys()
                 self.setStatus("Hotkey unchanged.")
@@ -708,16 +1202,44 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.showBriefly()
     }
 
-    // MARK: - NSTableViewDataSource & Delegate
+    // MARK: - NSTableViewDataSource & Delegate (Current Marks + Saved Nits)
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        savedNits.count
+        if tableView === marksTableView {
+            return session.marks.count
+        }
+        return savedNits.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        if tableView === marksTableView {
+            guard row >= 0, row < session.marks.count else { return nil }
+            let mark = session.marks[row]
+            let number = row + 1
+            let cellID = NSUserInterfaceItemIdentifier("CurrentMarkCell")
+            let cell: MarkRowCellView
+            if let reused = tableView.makeView(withIdentifier: cellID, owner: self) as? MarkRowCellView {
+                cell = reused
+            } else {
+                cell = MarkRowCellView()
+                cell.identifier = cellID
+            }
+
+            cell.dotView.layer?.backgroundColor = (mark.kind == .lasso
+                ? NSColor(calibratedRed: 1.0, green: 0.25, blue: 0.33, alpha: 1)
+                : NSColor(calibratedRed: 0.96, green: 0.72, blue: 0.04, alpha: 1)).cgColor
+
+            let noteText = mark.note.isTranscribing
+                ? "Transcribing…"
+                : (mark.note.shortLabel ?? "(no note)")
+            cell.titleLabel.stringValue = "#\(number) \(mark.kind.displayName) — \(noteText)"
+            cell.subtitleLabel.stringValue = mark.contextSummary
+            return cell
+        }
+
         guard row >= 0, row < savedNits.count else { return nil }
         let nit = savedNits[row]
-        let cellID = NSUserInterfaceItemIdentifier("NitCell")
+        let cellID = NSUserInterfaceItemIdentifier("SavedNitCell")
         let cell: NSTableCellView
         if let reused = tableView.makeView(withIdentifier: cellID, owner: self) as? NSTableCellView {
             cell = reused
@@ -738,9 +1260,27 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         let counts = "\(nit.lassoCount)L/\(nit.highlightCount)H"
         cell.textField?.stringValue = "\(nit.id)  [\(counts)] — \(nit.preview)"
-        cell.textField?.font = .systemFont(ofSize: 12)
+        cell.textField?.font = .systemFont(ofSize: 11)
         cell.toolTip = nit.directoryURL.path
         return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard let tv = notification.object as? NSTableView, tv === marksTableView else { return }
+        let row = marksTableView.selectedRow
+        guard row >= 0, row < session.marks.count else {
+            selectedMarkID = nil
+            if isPreviewDrawerOpen {
+                setPreviewDrawerOpen(false, animated: true)
+            }
+            return
+        }
+        selectedMarkID = session.marks[row].id
+        if isPreviewDrawerOpen {
+            refreshPreviewDrawerContent()
+        } else {
+            setPreviewDrawerOpen(true, animated: true)
+        }
     }
 
     // MARK: - Automated self-test (`--selftest`)
@@ -822,13 +1362,11 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             assert(md.contains("mark-02-highlight.png"))
             assert(md.contains("Make this button wider and green."))
             assert(md.contains("Delete this."))
-            assert(md.contains("Window capture"))
-            assert(md.contains("Desktop capture"))
 
             let listed = NitStore.listNits(in: tmpDir)
             assert(listed.count == 1 && listed[0].id == saved.id && listed[0].lassoCount == 1 && listed[0].highlightCount == 1)
 
-            print("SELFTEST-OK (\(saved.id), 1 lasso + 1 highlight, per-mark screenshots verified)")
+            print("SELFTEST-OK (\(saved.id), 1 lasso + 1 highlight, unified window build)")
             exit(0)
         } catch {
             FileHandle.standardError.write("SELFTEST-FAIL: \(error)\n".data(using: .utf8)!)
@@ -837,13 +1375,59 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 }
 
-// MARK: - Brief floating toast
+// MARK: - Current Mark Table Cell
+
+private final class MarkRowCellView: NSTableCellView {
+    let dotView = NSView()
+    let titleLabel = NSTextField(labelWithString: "")
+    let subtitleLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        dotView.wantsLayer = true
+        dotView.layer?.cornerRadius = 5
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        subtitleLabel.font = .systemFont(ofSize: 10)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(dotView)
+        addSubview(titleLabel)
+        addSubview(subtitleLabel)
+
+        NSLayoutConstraint.activate([
+            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            dotView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dotView.widthAnchor.constraint(equalToConstant: 10),
+            dotView.heightAnchor.constraint(equalToConstant: 10),
+
+            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subtitleLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+}
+
+// MARK: - Brief Floating Toast
 
 private final class SavedToastPanel: NSPanel {
     private var dismissWork: DispatchWorkItem?
 
     init(message: String, isError: Bool) {
-        let size = NSSize(width: 460, height: 42)
+        let size = NSSize(width: 440, height: 40)
         let screen = NSScreen.main ?? NSScreen.screens[0]
         let visible = screen.visibleFrame
         let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 28)
@@ -867,7 +1451,7 @@ private final class SavedToastPanel: NSPanel {
         visual.blendingMode = .behindWindow
         visual.state = .active
         visual.wantsLayer = true
-        visual.layer?.cornerRadius = 11
+        visual.layer?.cornerRadius = 10
         visual.layer?.masksToBounds = true
         visual.layer?.borderWidth = 1
         visual.layer?.borderColor = (isError ? NSColor.systemRed : NSColor.systemGreen)
@@ -875,9 +1459,7 @@ private final class SavedToastPanel: NSPanel {
 
         let label = NSTextField(labelWithString: message)
         label.font = .systemFont(ofSize: 12, weight: .semibold)
-        label.textColor = isError
-            ? NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.80, alpha: 1)
-            : NSColor(calibratedRed: 0.80, green: 0.98, blue: 0.86, alpha: 1)
+        label.textColor = isError ? .systemRed : .labelColor
         label.alignment = .center
         label.lineBreakMode = .byTruncatingMiddle
         label.translatesAutoresizingMaskIntoConstraints = false

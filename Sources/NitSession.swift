@@ -2,40 +2,38 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Orchestrates an active Nit capture session:
-/// - Keeps the floating `NitControlPanel` visible until "Save Nit" or "Discard"
-/// - Opens a lightweight full-screen drawing overlay whenever the user triggers
-///   Lasso or Highlight (via hotkey or control bar button)
-/// - Captures an individual Window or Desktop screenshot immediately upon finishing
-///   each stroke, adds it to the current nit's inventory, and optionally prompts for a note
+/// Owns the active in-progress nit state (marks, overall note, capture scope,
+/// default stamp, temporary full-screen drawing canvas, and note editor panel)
+/// and notifies `AppController` so the single unified Nits window stays in sync.
 final class NitSession: NSObject {
 
+    var onStateChanged: (() -> Void)?
     var onSaved: ((NitStore.SavedNitResult) -> Void)?
     var onError: ((String) -> Void)?
-    var onDiscard: (() -> Void)?
 
-    private let outputDirectory: URL
-    private let presets: [String]
-
-    private var controlPanel: NitControlPanel?
     private var canvases: [CGDirectDisplayID: (window: DrawingCanvasWindow, view: DrawingCanvasView, screen: NSScreen)] = [:]
     private var notePanel: NoteEditorPanel?
 
     private(set) var marks: [CapturedMark] = []
     private(set) var drawingTool: AnnotationKind? = nil
-    private(set) var captureScope: CaptureScope = .window
-    private(set) var defaultStamp: String? = nil
+    private(set) var busyStatus: String? = nil
+    var captureScope: CaptureScope = .window
+    var defaultStamp: String? = nil
+    var presets: [String] = PresetMessages.builtInDefaults
 
-    private let overallNote = NoteAttachment()
+    let overallNote = NoteAttachment()
+
     private var markCounter = 0
-    private var isBusy = false
     private var cursorPushed = false
     private var activeScreen: NSScreen
 
-    init(outputDirectory: URL, initialScope: CaptureScope = .window, presets: [String]) {
-        self.outputDirectory = outputDirectory
-        self.captureScope = initialScope
-        self.presets = presets
+    var hasAnyContent: Bool {
+        !marks.isEmpty || overallNote.hasAnyContent
+    }
+
+    var isBusy: Bool { busyStatus != nil }
+
+    override init() {
         let mouseLocation = NSEvent.mouseLocation
         self.activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
             ?? NSScreen.main
@@ -43,65 +41,20 @@ final class NitSession: NSObject {
         super.init()
     }
 
-    /// Starts the nit session, displays the persistent Control Bar, and begins drawing with `initialTool`.
-    func begin(initialTool: AnnotationKind) {
-        let panel = NitControlPanel(screen: activeScreen, initialScope: captureScope, presets: presets)
-        panel.onStartTool = { [weak self] tool in
-            self?.triggerTool(tool)
-        }
-        panel.onScopeChanged = { [weak self] scope in
-            self?.captureScope = scope
-            self?.updateControlPanel()
-        }
-        panel.onDefaultStampChanged = { [weak self] stamp in
-            self?.defaultStamp = stamp
-        }
-        panel.onOverallNote = { [weak self] in
-            self?.openOverallNoteEditor()
-        }
-        panel.onEditMark = { [weak self] id in
-            self?.openNoteEditorForMark(id: id, anchor: nil, screen: nil)
-        }
-        panel.onDeleteMark = { [weak self] id in
-            self?.deleteMark(id: id)
-        }
-        panel.onDiscard = { [weak self] in
-            self?.discard()
-        }
-        panel.onSaveNit = { [weak self] in
-            self?.saveNit()
-        }
-        panel.orderFrontRegardless()
-        self.controlPanel = panel
+    // MARK: - Drawing overlay lifecycle
 
-        startDrawing(tool: initialTool)
-    }
-
-    /// Triggered by global hotkey or Control Bar button while this nit session is open.
     func triggerTool(_ tool: AnnotationKind) {
         guard !isBusy else { return }
         if drawingTool == tool {
-            // Pressing the same tool again simply closes the drawing overlay, keeping the nit open
             stopDrawing()
         } else {
             startDrawing(tool: tool)
         }
     }
 
-    func discard() {
-        guard !isBusy else { return }
-        stopDrawing()
-        cleanupTempAudio()
-        dismissAll()
-        onDiscard?()
-    }
-
-    // MARK: - Drawing overlay lifecycle
-
     private func startDrawing(tool: AnnotationKind) {
         notePanel?.finishAndClose()
         notePanel = nil
-        controlPanel?.setDrawerExpanded(false)
 
         drawingTool = tool
 
@@ -127,15 +80,12 @@ final class NitSession: NSObject {
             }
         }
 
-        // Keep control bar floating above the drawing overlay
-        controlPanel?.orderFrontRegardless()
-
         if let primary = canvases[activeScreen.displayID] {
             primary.window.makeKeyAndOrderFront(nil)
             primary.window.makeFirstResponder(primary.view)
         }
         NSApp.activate(ignoringOtherApps: true)
-        updateControlPanel()
+        onStateChanged?()
     }
 
     func stopDrawing() {
@@ -149,18 +99,17 @@ final class NitSession: NSObject {
             NSCursor.pop()
             cursorPushed = false
         }
-        updateControlPanel()
+        onStateChanged?()
     }
 
-    /// Called by `DrawingCanvasView` as soon as the user finishes dragging a lasso or highlight stroke.
+    /// Called by `DrawingCanvasView` when the user releases the mouse after dragging a stroke.
     func finishStroke(points: [CGPoint], on screen: NSScreen) {
         guard let tool = drawingTool, !isBusy else { return }
         activeScreen = screen
-        isBusy = true
+        busyStatus = "Capturing…"
 
-        // Hide the drawing canvas immediately before capturing
         stopDrawing()
-        updateControlPanel(statusOverride: "Capturing…")
+        onStateChanged?()
 
         let strokeAnchorGlobal: NSPoint
         if let first = points.first {
@@ -201,34 +150,27 @@ final class NitSession: NSObject {
                 }
 
                 self.marks.append(mark)
-                self.isBusy = false
-                self.updateControlPanel()
+                self.busyStatus = nil
+                self.onStateChanged?()
 
-                // If no default preset message is selected, open the Note Editor immediately
-                // (so the user can 1-click "Delete this.", dictate a voice note, or type text)
                 if stamp == nil {
                     self.openNoteEditorForMark(id: mark.id, anchor: strokeAnchorGlobal, screen: screen)
                 }
             } catch {
-                self.isBusy = false
-                self.updateControlPanel()
+                self.busyStatus = nil
+                self.onStateChanged?()
                 self.onError?(error.localizedDescription)
             }
         }
     }
 
     func handleCanvasKeyDown(_ event: NSEvent) -> Bool {
-        if event.keyCode == 53 { // Esc exits drawing overlay, keeps Control Bar open
+        if event.keyCode == 53 { // Esc exits drawing overlay, keeps current nit intact
             stopDrawing()
             return true
         }
         let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if mods == .command && key == "s" {
-            stopDrawing()
-            saveNit()
-            return true
-        }
         if mods.isEmpty && key == "l" {
             startDrawing(tool: .lasso)
             return true
@@ -240,13 +182,25 @@ final class NitSession: NSObject {
         return false
     }
 
-    // MARK: - Marks & Note Editing
+    // MARK: - Marks, Note Editing, Discard & Save
 
     func deleteMark(id: String) {
         guard let idx = marks.firstIndex(where: { $0.id == id }) else { return }
         marks[idx].note.clearAudio()
         marks.remove(at: idx)
-        updateControlPanel()
+        onStateChanged?()
+    }
+
+    func discardCurrentNit() {
+        guard !isBusy else { return }
+        stopDrawing()
+        notePanel?.finishAndClose()
+        notePanel = nil
+        overallNote.clearAudio()
+        overallNote.textNote = ""
+        for m in marks { m.note.clearAudio() }
+        marks.removeAll()
+        onStateChanged?()
     }
 
     func openNoteEditorForMark(id: String, anchor: NSPoint?, screen: NSScreen?) {
@@ -267,53 +221,52 @@ final class NitSession: NSObject {
             anchorPoint: targetAnchor,
             on: targetScreen
         )
-        panel.onChange = { [weak self] in self?.updateControlPanel() }
+        panel.onChange = { [weak self] in self?.onStateChanged?() }
         panel.onDeleteRegion = { [weak self] in
             self?.notePanel = nil
             self?.deleteMark(id: mark.id)
         }
         panel.onClose = { [weak self] in
             self?.notePanel = nil
-            self?.updateControlPanel()
+            self?.onStateChanged?()
         }
         notePanel = panel
         panel.makeKeyAndOrderFront(nil)
         panel.focusTextField()
     }
 
-    func openOverallNoteEditor() {
+    func openOverallNoteEditor(near anchor: NSPoint?, on screen: NSScreen?) {
         notePanel?.finishAndClose()
         notePanel = nil
 
-        let anchor = NSPoint(x: activeScreen.frame.midX, y: activeScreen.frame.maxY - 140)
+        let targetScreen = screen ?? activeScreen
+        let targetAnchor = anchor ?? NSPoint(x: targetScreen.frame.midX, y: targetScreen.frame.midY)
         let panel = NoteEditorPanel(
             title: "Overall Nit Note",
             attachment: overallNote,
             presets: presets,
             deleteButtonTitle: nil,
-            anchorPoint: anchor,
-            on: activeScreen
+            anchorPoint: targetAnchor,
+            on: targetScreen
         )
-        panel.onChange = { [weak self] in self?.updateControlPanel() }
+        panel.onChange = { [weak self] in self?.onStateChanged?() }
         panel.onClose = { [weak self] in
             self?.notePanel = nil
-            self?.updateControlPanel()
+            self?.onStateChanged?()
         }
         notePanel = panel
         panel.makeKeyAndOrderFront(nil)
         panel.focusTextField()
     }
 
-    // MARK: - Save Nit
-
-    func saveNit() {
+    func saveNit(to outputDirectory: URL) {
         guard !isBusy else { return }
         stopDrawing()
         notePanel?.finishAndClose()
         notePanel = nil
 
-        isBusy = true
-        updateControlPanel(statusOverride: anyTranscribing ? "Finishing STT…" : "Saving…")
+        busyStatus = anyTranscribing ? "Finishing STT…" : "Saving…"
+        onStateChanged?()
 
         Task { @MainActor in
             let deadline = Date().addingTimeInterval(6.0)
@@ -321,10 +274,10 @@ final class NitSession: NSObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
 
-            self.updateControlPanel(statusOverride: "Saving…")
+            self.busyStatus = "Saving…"
+            self.onStateChanged?()
 
             do {
-                // If the user wrote an Overall Note with 0 marks, capture one context screenshot
                 if self.marks.isEmpty {
                     let captured = try await ScreenCapture.captureMark(
                         scope: self.captureScope,
@@ -350,50 +303,28 @@ final class NitSession: NSObject {
                 }
 
                 let saved = try NitStore.saveNit(
-                    to: self.outputDirectory,
+                    to: outputDirectory,
                     overall: self.overallNote,
                     marks: self.marks
                 )
 
-                self.cleanupTempAudio()
-                self.isBusy = false
-                self.dismissAll()
+                self.overallNote.clearAudio()
+                self.overallNote.textNote = ""
+                for m in self.marks { m.note.clearAudio() }
+                self.marks.removeAll()
+                self.busyStatus = nil
+                self.onStateChanged?()
                 self.onSaved?(saved)
             } catch {
-                self.isBusy = false
-                self.updateControlPanel()
+                self.busyStatus = nil
+                self.onStateChanged?()
                 self.onError?(error.localizedDescription)
             }
         }
     }
 
-    // MARK: - Helpers
-
     private var anyTranscribing: Bool {
         overallNote.isTranscribing || marks.contains(where: { $0.note.isTranscribing })
-    }
-
-    private func cleanupTempAudio() {
-        overallNote.clearAudio()
-        for m in marks { m.note.clearAudio() }
-    }
-
-    private func dismissAll() {
-        stopDrawing()
-        notePanel?.orderOut(nil)
-        notePanel = nil
-        controlPanel?.orderOut(nil)
-        controlPanel = nil
-    }
-
-    private func updateControlPanel(statusOverride: String? = nil) {
-        controlPanel?.update(
-            marks: marks,
-            drawingTool: drawingTool,
-            scope: captureScope,
-            hasOverallNote: overallNote.hasAnyContent,
-            statusOverride: statusOverride
-        )
     }
 }
 

@@ -43,7 +43,7 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         let size = NSSize(width: 450, height: 390)
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable, .hudWindow, .utilityWindow],
+            styleMask: [.titled, .closable, .utilityWindow],
             backing: .buffered,
             defer: false
         )
@@ -54,7 +54,6 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         self.isReleasedWhenClosed = false
         self.hidesOnDeactivate = false
-        self.appearance = NSAppearance(named: .darkAqua)
         self.delegate = self
 
         buildUI(title: title, deleteButtonTitle: deleteButtonTitle)
@@ -63,15 +62,12 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
     }
 
     private func buildUI(title: String, deleteButtonTitle: String?) {
-        let root = NSVisualEffectView()
-        root.material = .hudWindow
-        root.blendingMode = .behindWindow
-        root.state = .active
+        let root = NSView()
         root.translatesAutoresizingMaskIntoConstraints = false
 
         titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
-        titleLabel.textColor = .white
+        titleLabel.textColor = .labelColor
 
         // Quick preset message chips (1-click apply & close)
         let presetHeader = NSTextField(labelWithString: "QUICK MESSAGES (CLICK TO APPLY)")
@@ -109,7 +105,7 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         voiceStatusLabel.preferredMaxLayoutWidth = 414
 
         transcriptBox.font = .systemFont(ofSize: 12)
-        transcriptBox.textColor = NSColor(calibratedRed: 0.78, green: 0.96, blue: 0.85, alpha: 1)
+        transcriptBox.textColor = .systemGreen
         transcriptBox.maximumNumberOfLines = 4
         transcriptBox.lineBreakMode = .byWordWrapping
         transcriptBox.preferredMaxLayoutWidth = 414
@@ -122,14 +118,14 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .bezelBorder
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = NSColor(white: 0.08, alpha: 0.9)
+        scrollView.backgroundColor = .textBackgroundColor
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         textView.isRichText = false
         textView.font = .systemFont(ofSize: 13)
-        textView.textColor = .white
-        textView.insertionPointColor = .white
-        textView.backgroundColor = NSColor(white: 0.08, alpha: 0.9)
+        textView.textColor = .textColor
+        textView.insertionPointColor = .controlAccentColor
+        textView.backgroundColor = .textBackgroundColor
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
