@@ -1,28 +1,34 @@
 import AppKit
 import Carbon
 
-/// System-wide keyboard shortcut (Carbon hot key) used to toggle screen annotation
-/// mode from any app. Default: Command + Shift + Minus (⌘⇧-).
+/// System-wide keyboard shortcuts (Carbon hot keys) supporting multiple slots
+/// (e.g., Lasso mode and Coarse Highlighter mode).
 final class HotkeyCenter {
 
-    static let defaultKeyCode: UInt32 = 27 // kVK_ANSI_Minus ('-')
-    static let defaultModifiers: UInt32 = UInt32(cmdKey | shiftKey)
+    enum Slot: UInt32, CaseIterable {
+        case lasso = 1
+        case highlight = 2
+    }
+
+    static let defaultLassoKeyCode: UInt32 = 27        // kVK_ANSI_Minus ('-')
+    static let defaultLassoModifiers: UInt32 = UInt32(cmdKey | shiftKey)
+
+    static let defaultHighlightKeyCode: UInt32 = 4     // kVK_ANSI_H ('H')
+    static let defaultHighlightModifiers: UInt32 = UInt32(cmdKey | shiftKey)
 
     fileprivate static let signature: OSType = 0x4E495453 // 'NITS'
 
-    var onTrigger: (() -> Void)?
+    var onTrigger: ((Slot) -> Void)?
 
-    private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRefs: [Slot: EventHotKeyRef] = [:]
     private var handlerInstalled = false
 
-    var isRegistered: Bool { hotKeyRef != nil }
-
     @discardableResult
-    func register(keyCode: UInt32, carbonModifiers: UInt32) -> Bool {
-        unregister()
+    func register(slot: Slot, keyCode: UInt32, carbonModifiers: UInt32) -> Bool {
+        unregister(slot: slot)
         installHandlerIfNeeded()
         var ref: EventHotKeyRef?
-        let id = EventHotKeyID(signature: Self.signature, id: 1)
+        let id = EventHotKeyID(signature: Self.signature, id: slot.rawValue)
         let err = RegisterEventHotKey(
             keyCode,
             carbonModifiers,
@@ -32,16 +38,21 @@ final class HotkeyCenter {
             &ref
         )
         if err == noErr, let ref {
-            hotKeyRef = ref
+            hotKeyRefs[slot] = ref
             return true
         }
         return false
     }
 
-    func unregister() {
-        if let ref = hotKeyRef {
+    func unregister(slot: Slot) {
+        if let ref = hotKeyRefs.removeValue(forKey: slot) {
             UnregisterEventHotKey(ref)
-            hotKeyRef = nil
+        }
+    }
+
+    func unregisterAll() {
+        for slot in Slot.allCases {
+            unregister(slot: slot)
         }
     }
 
@@ -75,11 +86,13 @@ private let hotkeyEventHandler: EventHandlerUPP = { _, event, userData in
         nil,
         &hotKeyID
     )
-    guard err == noErr, hotKeyID.signature == HotkeyCenter.signature else {
+    guard err == noErr,
+          hotKeyID.signature == HotkeyCenter.signature,
+          let slot = HotkeyCenter.Slot(rawValue: hotKeyID.id) else {
         return OSStatus(eventNotHandledErr)
     }
     let center = Unmanaged<HotkeyCenter>.fromOpaque(userData).takeUnretainedValue()
-    DispatchQueue.main.async { center.onTrigger?() }
+    DispatchQueue.main.async { center.onTrigger?(slot) }
     return noErr
 }
 

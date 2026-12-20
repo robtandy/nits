@@ -1,23 +1,16 @@
 import CoreGraphics
 import Foundation
 
-/// Atomic persistence for captured issues in `<outputDir>/NNN-YYYYMMDD-HHMMSS/`
+/// Atomic persistence for captured nits in `<outputDir>/NNN-YYYYMMDD-HHMMSS/`
 /// plus an auto-generated `<outputDir>/README.md` for coding agents.
-enum IssueStore {
+enum NitStore {
 
-    struct ScreenshotInput {
-        let filename: String
-        let displayID: CGDirectDisplayID
-        let widthPoints: Int
-        let heightPoints: Int
-        let scale: CGFloat
-        let pngData: Data
-    }
-
-    struct SavedIssueResult {
+    struct SavedNitResult {
         let id: String
         let directoryURL: URL
         let markdownURL: URL
+        let lassoCount: Int
+        let highlightCount: Int
     }
 
     private struct JSONRecord: Codable {
@@ -31,13 +24,6 @@ enum IssueStore {
             let x: Double
             let y: Double
         }
-        struct DisplayInfo: Codable {
-            let screenshot: String
-            let displayID: UInt32
-            let widthPoints: Int
-            let heightPoints: Int
-            let scale: Double
-        }
         struct Overall: Codable {
             let textNote: String
             let audioFile: String?
@@ -45,10 +31,18 @@ enum IssueStore {
             let transcript: String
             let transcriptError: String?
         }
-        struct Region: Codable {
+        struct Mark: Codable {
             let id: String
             let number: Int
+            let kind: AnnotationKind
+            let scope: CaptureScope
             let screenshot: String
+            let appName: String?
+            let bundleIdentifier: String?
+            let windowTitle: String?
+            let widthPoints: Int
+            let heightPoints: Int
+            let scale: Double
             let textNote: String
             let audioFile: String?
             let audioDurationSeconds: Double?
@@ -66,45 +60,45 @@ enum IssueStore {
 
         let id: String
         let createdAt: String
-        let frontmostApp: FrontmostAppInfo?
-        let displays: [DisplayInfo]
+        let lassoCount: Int
+        let highlightCount: Int
         let overall: Overall
-        let regions: [Region]
+        let marks: [Mark]
         let files: Files
     }
 
     static let directoryReadmeContent = """
     # nits-found
 
-    This directory was created by **[Nits](https://github.com/robtandy/nits)**, a macOS screen-annotation app for lassoing UI areas, attaching voice/text notes, and handing visual feedback to coding agents.
+    This directory was created by **[Nits](https://github.com/robtandy/nits)**, a macOS screen-annotation app for capturing visual nits (lassos and coarse text highlights with voice/text/preset notes) to hand off to coding agents.
 
     ## Directory layout
 
-    Each numbered subdirectory is one captured issue, sorted chronologically:
+    Each numbered subdirectory is one captured **nit**, sorted chronologically:
 
     ```text
     nits-found/
     ├── README.md                  # This file
     ├── 001-YYYYMMDD-HHMMSS/
-    │   ├── issue.md               # Start here: summary, transcripts, typed notes, coordinates
-    │   ├── issue.json             # Full structured metadata
-    │   ├── screenshot.png         # Annotated Retina screenshot with numbered red lassos (1, 2, ...)
+    │   ├── nit.md                 # Start here: overall note + numbered marks, screenshots, transcripts, notes
+    │   ├── nit.json               # Full structured metadata
+    │   ├── mark-01-lasso.png      # Individual window or desktop screenshot for Mark 1 (red lasso)
+    │   ├── mark-02-highlight.png  # Individual window or desktop screenshot for Mark 2 (yellow highlight)
     │   ├── audio-overall.wav      # Optional overall voice recording
-    │   └── audio-region-1.wav     # Optional per-lasso voice recording(s)
+    │   └── audio-mark-01.wav      # Optional per-mark voice recording(s)
     └── 002-YYYYMMDD-HHMMSS/
         └── ...
     ```
 
     ## How to interpret this directory (for coding agents)
 
-    1. **Read `issue.md` first** inside each `NNN-*/` folder. It lists:
-       - The **active application** and display dimensions at capture time.
-       - Any **Overall Note** (on-device voice transcript and/or typed note).
-       - Numbered **`### Region N`** entries corresponding to each lasso drawn on the screen, including its voice transcript, typed note, and top-left pixel/point bounds.
-    2. **Inspect `screenshot.png`** alongside `issue.md`. Each red lasso has a numbered circle (`1`, `2`, `3`, …) that maps directly to `### Region 1`, `### Region 2`, `### Region 3`, etc.
-    3. **Use `issue.json`** if you need exact stroke points or structured bounds.
+    1. **Read `nit.md` first** inside each `NNN-*/` folder. It lists:
+       - Any **Overall Note** (voice transcript and/or typed note).
+       - Each numbered **`### Mark N (Lasso)`** or **`### Mark N (Highlight)`** with its own dedicated screenshot filename, captured window/app/desktop context, voice transcript, typed/default note (e.g. `"Delete this."`), and top-left point bounds.
+    2. **Inspect each mark's screenshot** (`mark-01-lasso.png`, `mark-02-highlight.png`, …) alongside its section in `nit.md`. Because every lasso or highlight captures its own screenshot at the moment it was drawn, a single nit can span multiple scroll positions, tabs, or windows.
+    3. **Use `nit.json`** if you need exact stroke coordinates or structured bounds.
     4. **Ignore `.wav` files** unless a transcript appears unclear or failed speech recognition.
-    5. **Apply the requested edits** to the relevant source files and summarize what you changed per issue ID.
+    5. **Apply the requested edits** to the relevant source files and summarize what you changed per nit ID.
     """
 
     static func defaultOutputDirectory() -> URL {
@@ -117,10 +111,14 @@ enum IssueStore {
         let readmeURL = outputDir.appendingPathComponent("README.md")
         if !fm.fileExists(atPath: readmeURL.path) {
             try directoryReadmeContent.write(to: readmeURL, atomically: true, encoding: .utf8)
+        } else if let existing = try? String(contentsOf: readmeURL, encoding: .utf8),
+                  existing.contains("issue.md") && existing.contains("# nits-found") {
+            // Upgrade auto-generated README from earlier issue.md naming
+            try directoryReadmeContent.write(to: readmeURL, atomically: true, encoding: .utf8)
         }
     }
 
-    static func nextIssueID(in outputDir: URL, date: Date = Date()) -> String {
+    static func nextNitID(in outputDir: URL, date: Date = Date()) -> String {
         let fm = FileManager.default
         var maxSeq = 0
         if let entries = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: [.isDirectoryKey]) {
@@ -148,41 +146,22 @@ enum IssueStore {
         return base
     }
 
-    static func saveIssue(
+    static func saveNit(
         to outputDir: URL,
-        frontmostApp: FrontmostAppInfo?,
-        screenshots: [ScreenshotInput],
-        screenshotNameByDisplay: [CGDirectDisplayID: String],
         overall: NoteAttachment,
-        regions: [LassoRegion]
-    ) throws -> SavedIssueResult {
+        marks: [CapturedMark]
+    ) throws -> SavedNitResult {
         let fm = FileManager.default
         try ensureDirectoryReadme(in: outputDir)
 
         let now = Date()
-        let issueID = nextIssueID(in: outputDir, date: now)
-        let tmpDir = outputDir.appendingPathComponent(".tmp-\(issueID)-\(UUID().uuidString.prefix(6))", isDirectory: true)
-        let finalDir = outputDir.appendingPathComponent(issueID, isDirectory: true)
+        let nitID = nextNitID(in: outputDir, date: now)
+        let tmpDir = outputDir.appendingPathComponent(".tmp-\(nitID)-\(UUID().uuidString.prefix(6))", isDirectory: true)
+        let finalDir = outputDir.appendingPathComponent(nitID, isDirectory: true)
         try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
         do {
             var screenshotNames: [String] = []
-            var displayInfos: [JSONRecord.DisplayInfo] = []
-            for shot in screenshots {
-                let dest = tmpDir.appendingPathComponent(shot.filename)
-                try shot.pngData.write(to: dest, options: .atomic)
-                screenshotNames.append(shot.filename)
-                displayInfos.append(
-                    JSONRecord.DisplayInfo(
-                        screenshot: shot.filename,
-                        displayID: shot.displayID,
-                        widthPoints: shot.widthPoints,
-                        heightPoints: shot.heightPoints,
-                        scale: Double(shot.scale)
-                    )
-                )
-            }
-
             var audioNames: [String] = []
 
             var overallAudioFile: String?
@@ -200,36 +179,54 @@ enum IssueStore {
                 transcriptError: overall.transcriptError
             )
 
-            var regionRecords: [JSONRecord.Region] = []
-            for (index, region) in regions.enumerated() {
+            var markRecords: [JSONRecord.Mark] = []
+            var lassoCount = 0
+            var highlightCount = 0
+
+            for (index, mark) in marks.enumerated() {
                 let number = index + 1
+                if mark.kind == .lasso { lassoCount += 1 } else { highlightCount += 1 }
+
+                let shotName = String(format: "mark-%02d-%@.png", number, mark.kind.rawValue)
+                let annotated = try ScreenCapture.renderAnnotatedImage(for: mark, number: number)
+                let pngData = try ScreenCapture.encodePNG(annotated)
+                try pngData.write(to: tmpDir.appendingPathComponent(shotName), options: .atomic)
+                screenshotNames.append(shotName)
+
                 var audioFile: String?
-                if let srcAudio = region.note.audioURL, fm.fileExists(atPath: srcAudio.path) {
-                    let fname = "audio-region-\(number).wav"
+                if let srcAudio = mark.note.audioURL, fm.fileExists(atPath: srcAudio.path) {
+                    let fname = String(format: "audio-mark-%02d.wav", number)
                     try fm.copyItem(at: srcAudio, to: tmpDir.appendingPathComponent(fname))
                     audioFile = fname
                     audioNames.append(fname)
                 }
 
-                let tl = region.topLeftBounds
-                let shotFile = screenshotNameByDisplay[region.displayID] ?? (screenshotNames.first ?? "screenshot.png")
-                let pts = region.points.map { p in
+                let tl = mark.topLeftBounds
+                let pts = mark.localPoints.map { p in
                     JSONRecord.Point(
                         x: (Double(p.x) * 10).rounded() / 10,
-                        y: (Double(region.screenSize.height - p.y) * 10).rounded() / 10
+                        y: (Double(mark.captureSizePoints.height - p.y) * 10).rounded() / 10
                     )
                 }
 
-                regionRecords.append(
-                    JSONRecord.Region(
-                        id: region.id,
+                markRecords.append(
+                    JSONRecord.Mark(
+                        id: mark.id,
                         number: number,
-                        screenshot: shotFile,
-                        textNote: region.note.textNote.trimmingCharacters(in: .whitespacesAndNewlines),
+                        kind: mark.kind,
+                        scope: mark.scope,
+                        screenshot: shotName,
+                        appName: mark.appName,
+                        bundleIdentifier: mark.bundleIdentifier,
+                        windowTitle: mark.windowTitle,
+                        widthPoints: Int(round(mark.captureSizePoints.width)),
+                        heightPoints: Int(round(mark.captureSizePoints.height)),
+                        scale: Double(mark.scale),
+                        textNote: mark.note.textNote.trimmingCharacters(in: .whitespacesAndNewlines),
                         audioFile: audioFile,
-                        audioDurationSeconds: audioFile != nil ? (region.note.audioDuration * 100).rounded() / 100 : nil,
-                        transcript: region.note.transcript.trimmingCharacters(in: .whitespacesAndNewlines),
-                        transcriptError: region.note.transcriptError,
+                        audioDurationSeconds: audioFile != nil ? (mark.note.audioDuration * 100).rounded() / 100 : nil,
+                        transcript: mark.note.transcript.trimmingCharacters(in: .whitespacesAndNewlines),
+                        transcriptError: mark.note.transcriptError,
                         bounds: JSONRecord.Bounds(
                             minX: Int(round(tl.minX)),
                             minY: Int(round(tl.minY)),
@@ -246,15 +243,15 @@ enum IssueStore {
             let createdAt = iso.string(from: now)
 
             let record = JSONRecord(
-                id: issueID,
+                id: nitID,
                 createdAt: createdAt,
-                frontmostApp: frontmostApp,
-                displays: displayInfos,
+                lassoCount: lassoCount,
+                highlightCount: highlightCount,
                 overall: overallRecord,
-                regions: regionRecords,
+                marks: markRecords,
                 files: JSONRecord.Files(
-                    markdown: "issue.md",
-                    json: "issue.json",
+                    markdown: "nit.md",
+                    json: "nit.json",
                     screenshots: screenshotNames,
                     audio: audioNames
                 )
@@ -264,16 +261,18 @@ enum IssueStore {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             var jsonData = try encoder.encode(record)
             jsonData.append(0x0A)
-            try jsonData.write(to: tmpDir.appendingPathComponent("issue.json"), options: .atomic)
+            try jsonData.write(to: tmpDir.appendingPathComponent("nit.json"), options: .atomic)
 
             let markdown = renderMarkdown(record: record)
-            try markdown.write(to: tmpDir.appendingPathComponent("issue.md"), atomically: true, encoding: .utf8)
+            try markdown.write(to: tmpDir.appendingPathComponent("nit.md"), atomically: true, encoding: .utf8)
 
             try fm.moveItem(at: tmpDir, to: finalDir)
-            return SavedIssueResult(
-                id: issueID,
+            return SavedNitResult(
+                id: nitID,
                 directoryURL: finalDir,
-                markdownURL: finalDir.appendingPathComponent("issue.md")
+                markdownURL: finalDir.appendingPathComponent("nit.md"),
+                lassoCount: lassoCount,
+                highlightCount: highlightCount
             )
         } catch {
             try? fm.removeItem(at: tmpDir)
@@ -290,19 +289,10 @@ enum IssueStore {
     }
 
     private static func renderMarkdown(record: JSONRecord) -> String {
-        var lines: [String] = ["# Issue \(record.id)", ""]
+        var lines: [String] = ["# Nit \(record.id)", ""]
 
         lines.append("- **Created:** `\(record.createdAt)`")
-        if let app = record.frontmostApp {
-            if let bid = app.bundleIdentifier {
-                lines.append("- **Active app:** `\(app.name)` (`\(bid)`)")
-            } else {
-                lines.append("- **Active app:** `\(app.name)`")
-            }
-        }
-        for d in record.displays {
-            lines.append("- **Screenshot:** `\(d.screenshot)` (`\(d.widthPoints)x\(d.heightPoints)` pt @ \(Int(round(d.scale)))x — red lassos are numbered to match the regions below)")
-        }
+        lines.append("- **Inventory:** \(record.lassoCount) lasso(s), \(record.highlightCount) highlight(s)")
 
         let ov = record.overall
         if !ov.transcript.isEmpty || !ov.textNote.isEmpty || ov.audioFile != nil || ov.transcriptError != nil {
@@ -320,42 +310,61 @@ enum IssueStore {
                 lines.append("")
             }
             if !ov.textNote.isEmpty {
-                lines.append("**Typed note:**")
+                lines.append("**Note:**")
                 lines.append(quoteBlock(ov.textNote))
                 lines.append("")
             }
         }
 
-        if !record.regions.isEmpty {
+        if !record.marks.isEmpty {
             lines.append("")
-            lines.append("## Regions")
+            lines.append("## Marks")
             lines.append("")
-            for r in record.regions {
-                lines.append("### Region \(r.number)")
+            for m in record.marks {
+                lines.append("### Mark \(m.number) (\(m.kind.displayName))")
                 lines.append("")
-                if !r.transcript.isEmpty {
-                    let label = r.audioFile.map { "- **Voice transcript** (`\($0)`):" } ?? "- **Voice transcript:**"
+                lines.append("- **Screenshot:** `\(m.screenshot)` (\(m.scope.displayName) capture, `\(m.widthPoints)x\(m.heightPoints)` pt @ \(Int(round(m.scale)))x)")
+
+                var ctxParts: [String] = []
+                if let app = m.appName, !app.isEmpty {
+                    if let bid = m.bundleIdentifier, !bid.isEmpty {
+                        ctxParts.append("`\(app)` (`\(bid)`)")
+                    } else {
+                        ctxParts.append("`\(app)`")
+                    }
+                }
+                if let wt = m.windowTitle, !wt.isEmpty {
+                    ctxParts.append("window `\(wt)`")
+                }
+                if !ctxParts.isEmpty {
+                    lines.append("- **Context:** \(ctxParts.joined(separator: " — "))")
+                }
+
+                if !m.transcript.isEmpty {
+                    let label = m.audioFile.map { "- **Voice transcript** (`\($0)`):" } ?? "- **Voice transcript:**"
                     lines.append(label)
-                    for q in quoteBlock(r.transcript).split(separator: "\n", omittingEmptySubsequences: false) {
+                    for q in quoteBlock(m.transcript).split(separator: "\n", omittingEmptySubsequences: false) {
                         lines.append("  \(q)")
                     }
-                } else if let af = r.audioFile {
-                    let suffix = r.transcriptError.map { " (transcription note: \($0))" } ?? " (empty transcript)"
+                } else if let af = m.audioFile {
+                    let suffix = m.transcriptError.map { " (transcription note: \($0))" } ?? " (empty transcript)"
                     lines.append("- **Voice audio:** `\(af)`\(suffix)")
                 }
 
-                if !r.textNote.isEmpty {
-                    lines.append("- **Typed note:**")
-                    for q in quoteBlock(r.textNote).split(separator: "\n", omittingEmptySubsequences: false) {
+                if !m.textNote.isEmpty {
+                    lines.append("- **Note:**")
+                    for q in quoteBlock(m.textNote).split(separator: "\n", omittingEmptySubsequences: false) {
                         lines.append("  \(q)")
                     }
                 }
 
-                if r.transcript.isEmpty && r.audioFile == nil && r.textNote.isEmpty {
+                if m.transcript.isEmpty && m.audioFile == nil && m.textNote.isEmpty {
                     lines.append("- *(Visual highlight only — no attached note)*")
                 }
 
-                lines.append("- **Bounds:** `x: \(r.bounds.minX)..\(r.bounds.maxX), y: \(r.bounds.minY)..\(r.bounds.maxY)` pt (top-left origin on `\(r.screenshot)`)")
+                if !m.points.isEmpty {
+                    lines.append("- **Bounds:** `x: \(m.bounds.minX)..\(m.bounds.maxX), y: \(m.bounds.minY)..\(m.bounds.maxY)` pt (top-left origin on `\(m.screenshot)`)")
+                }
                 lines.append("")
             }
         }
@@ -363,7 +372,7 @@ enum IssueStore {
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
     }
 
-    static func listIssues(in outputDir: URL) -> [SavedIssueSummary] {
+    static func listNits(in outputDir: URL) -> [SavedNitSummary] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: outputDir,
@@ -373,14 +382,14 @@ enum IssueStore {
             return []
         }
 
-        var results: [SavedIssueSummary] = []
+        var results: [SavedNitSummary] = []
         let decoder = JSONDecoder()
 
         for entry in entries.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) {
             let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             guard isDir else { continue }
-            let jsonURL = entry.appendingPathComponent("issue.json")
-            let mdURL = entry.appendingPathComponent("issue.md")
+            let jsonURL = entry.appendingPathComponent("nit.json")
+            let mdURL = entry.appendingPathComponent("nit.md")
             guard let data = try? Data(contentsOf: jsonURL),
                   let record = try? decoder.decode(JSONRecord.self, from: data) else {
                 continue
@@ -389,18 +398,19 @@ enum IssueStore {
             let snippetCandidates: [String] = [
                 record.overall.transcript,
                 record.overall.textNote,
-            ] + record.regions.flatMap { [$0.transcript, $0.textNote] }
+            ] + record.marks.flatMap { [$0.transcript, $0.textNote] }
             let firstSnippet = snippetCandidates
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { !$0.isEmpty } ?? "\(record.regions.count) visual highlight(s)"
+                .first { !$0.isEmpty } ?? "\(record.marks.count) mark(s)"
 
             results.append(
-                SavedIssueSummary(
+                SavedNitSummary(
                     id: record.id,
                     directoryURL: entry,
                     markdownURL: mdURL,
                     createdAt: record.createdAt,
-                    regionCount: record.regions.count,
+                    lassoCount: record.lassoCount,
+                    highlightCount: record.highlightCount,
                     preview: firstSnippet
                 )
             )

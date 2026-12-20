@@ -6,8 +6,9 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-/// Captures a clean Retina PNG screenshot of a display using ScreenCaptureKit
-/// (excluding Nits' own overlay windows) and composites numbered red lassos on top.
+/// Captures Retina screenshots of either the target window under a stroke or the
+/// full display desktop using ScreenCaptureKit (always excluding Nits' own windows),
+/// and renders numbered red lassos / yellow coarse highlights onto CGImages.
 enum ScreenCapture {
 
     enum CaptureError: LocalizedError {
@@ -23,21 +24,32 @@ enum ScreenCapture {
             case .displayNotFound:
                 return "Could not find the target display to capture."
             case .renderFailed:
-                return "Failed to composite annotations onto the captured screenshot."
+                return "Failed to composite annotation onto the captured screenshot."
             case .encodingFailed:
                 return "Failed to encode screenshot as PNG."
             }
         }
     }
 
-    /// Captures the specified display (excluding all windows owned by Nits),
-    /// draws the numbered lassos for that display, and returns PNG bytes.
-    static func captureAnnotatedPNG(
-        displayID: CGDirectDisplayID,
-        screenSize: CGSize,
-        scale: CGFloat,
-        numberedRegions: [(number: Int, region: LassoRegion)]
-    ) async throws -> Data {
+    struct MarkCaptureOutput {
+        let rawImage: CGImage
+        let localPoints: [CGPoint]
+        let captureSizePoints: CGSize
+        let actualScope: CaptureScope
+        let appName: String?
+        let bundleIdentifier: String?
+        let windowTitle: String?
+    }
+
+    /// Captures a clean Retina screenshot for one lasso or highlight stroke.
+    /// When `scope == .window`, finds the top-most normal app window under the stroke
+    /// and captures its frame (falling back to `.desktop` if none is hit).
+    static func captureMark(
+        scope: CaptureScope,
+        screen: NSScreen,
+        strokePointsAppKit: [CGPoint],
+        kind: AnnotationKind
+    ) async throws -> MarkCaptureOutput {
         let shareable: SCShareableContent
         do {
             shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -45,12 +57,67 @@ enum ScreenCapture {
             throw CaptureError.permissionRequired
         }
 
+        let displayID = screen.displayID
         guard let display = shareable.displays.first(where: { $0.displayID == displayID })
             ?? shareable.displays.first else {
             throw CaptureError.displayNotFound
         }
 
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
+        let scale = screen.backingScaleFactor
         let myPID = ProcessInfo.processInfo.processIdentifier
+
+        // Convert stroke points from display-local AppKit (bottom-left origin) -> global CG (top-left origin)
+        let cgPoints: [CGPoint] = strokePointsAppKit.map { pt in
+            let globalAppX = screen.frame.minX + pt.x
+            let globalAppY = screen.frame.minY + pt.y
+            return CGPoint(x: globalAppX, y: primaryHeight - globalAppY)
+        }
+
+        let strokeBoundsCG: CGRect
+        if let first = cgPoints.first {
+            var minX = first.x, maxX = first.x
+            var minY = first.y, maxY = first.y
+            for p in cgPoints {
+                minX = min(minX, p.x); maxX = max(maxX, p.x)
+                minY = min(minY, p.y); maxY = max(maxY, p.y)
+            }
+            strokeBoundsCG = CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+        } else {
+            strokeBoundsCG = CGRect(x: display.frame.midX, y: display.frame.midY, width: 1, height: 1)
+        }
+
+        var captureFrameCG = display.frame
+        var actualScope: CaptureScope = .desktop
+        var appName: String?
+        var bundleIdentifier: String?
+        var windowTitle: String?
+
+        if scope == .window,
+           let targetWin = findTopWindow(under: strokeBoundsCG, in: shareable.windows, excludingPID: myPID) {
+            let clamped = targetWin.frame.intersection(display.frame)
+            if !clamped.isNull && clamped.width >= 40 && clamped.height >= 40 {
+                captureFrameCG = clamped
+                actualScope = .window
+                appName = targetWin.owningApplication?.applicationName
+                bundleIdentifier = targetWin.owningApplication?.bundleIdentifier
+                windowTitle = targetWin.title
+            }
+        } else if let topWin = findTopWindow(under: strokeBoundsCG, in: shareable.windows, excludingPID: myPID) {
+            // Even in Desktop mode, record which app/window was underneath for agent context
+            appName = topWin.owningApplication?.applicationName
+            bundleIdentifier = topWin.owningApplication?.bundleIdentifier
+            windowTitle = topWin.title
+        }
+
+        // Display-local top-left sourceRect for ScreenCaptureKit
+        let sourceRect = CGRect(
+            x: captureFrameCG.minX - display.frame.minX,
+            y: captureFrameCG.minY - display.frame.minY,
+            width: captureFrameCG.width,
+            height: captureFrameCG.height
+        )
+
         let excludedApps = shareable.applications.filter { $0.processID == myPID }
         let filter = SCContentFilter(
             display: display,
@@ -59,8 +126,9 @@ enum ScreenCapture {
         )
 
         let config = SCStreamConfiguration()
-        config.width = Int(round(CGFloat(display.width) * scale))
-        config.height = Int(round(CGFloat(display.height) * scale))
+        config.sourceRect = sourceRect
+        config.width = max(1, Int(round(sourceRect.width * scale)))
+        config.height = max(1, Int(round(sourceRect.height * scale)))
         config.showsCursor = false
         config.capturesAudio = false
 
@@ -74,21 +142,78 @@ enum ScreenCapture {
             throw CaptureError.permissionRequired
         }
 
-        let annotated = try compositeRegions(
-            onto: rawImage,
-            screenSize: screenSize,
-            numberedRegions: numberedRegions
+        // Map global CG stroke points into capture-local bottom-left-origin points (matches CGContext)
+        let localPoints: [CGPoint] = cgPoints.map { p in
+            let lx = p.x - captureFrameCG.minX
+            let lyTop = p.y - captureFrameCG.minY
+            return CGPoint(x: lx, y: captureFrameCG.height - lyTop)
+        }
+
+        return MarkCaptureOutput(
+            rawImage: rawImage,
+            localPoints: localPoints,
+            captureSizePoints: captureFrameCG.size,
+            actualScope: actualScope,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle
         )
-        return try encodePNG(annotated)
     }
 
-    /// Draws the numbered red lassos onto a CGImage.
-    /// Exposed internally so `--selftest` can exercise rendering without screen capture permissions.
-    static func compositeRegions(
-        onto image: CGImage,
-        screenSize: CGSize,
-        numberedRegions: [(number: Int, region: LassoRegion)]
-    ) throws -> CGImage {
+    /// Uses CGWindowListCopyWindowInfo (strict front-to-back z-order) to find the top-most
+    /// normal application window underneath `strokeBoundsCG`, then returns the matching SCWindow.
+    private static func findTopWindow(
+        under strokeBoundsCG: CGRect,
+        in scWindows: [SCWindow],
+        excludingPID myPID: pid_t
+    ) -> SCWindow? {
+        let scByID: [CGWindowID: SCWindow] = Dictionary(
+            uniqueKeysWithValues: scWindows
+                .filter { $0.isOnScreen && $0.windowLayer == 0 && $0.owningApplication?.processID != myPID }
+                .map { ($0.windowID, $0) }
+        )
+
+        let center = CGPoint(x: strokeBoundsCG.midX, y: strokeBoundsCG.midY)
+
+        if let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            // First pass: front-most normal window containing the stroke center
+            for info in infoList {
+                guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
+                      let num = info[kCGWindowNumber as String] as? CGWindowID,
+                      let scWin = scByID[num] else {
+                    continue
+                }
+                if scWin.frame.width >= 50 && scWin.frame.height >= 50 && scWin.frame.contains(center) {
+                    return scWin
+                }
+            }
+            // Second pass: front-most normal window intersecting the stroke bounds
+            for info in infoList {
+                guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
+                      let num = info[kCGWindowNumber as String] as? CGWindowID,
+                      let scWin = scByID[num] else {
+                    continue
+                }
+                if scWin.frame.width >= 50 && scWin.frame.height >= 50 && scWin.frame.intersects(strokeBoundsCG) {
+                    return scWin
+                }
+            }
+        }
+
+        // Fallback to SCShareableContent order
+        return scWindows.first {
+            $0.isOnScreen && $0.windowLayer == 0
+                && $0.owningApplication?.processID != myPID
+                && $0.frame.width >= 50 && $0.frame.height >= 50
+                && $0.frame.intersects(strokeBoundsCG)
+        }
+    }
+
+    /// Composites a single mark's red lasso or yellow coarse highlighter + numbered badge onto its raw CGImage.
+    static func renderAnnotatedImage(for mark: CapturedMark, number: Int) throws -> CGImage {
+        let image = mark.rawImage
         let width = image.width
         let height = image.height
         let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
@@ -106,19 +231,17 @@ enum ScreenCapture {
 
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        let scaleX = CGFloat(width) / max(1, screenSize.width)
-        let scaleY = CGFloat(height) / max(1, screenSize.height)
+        let scaleX = CGFloat(width) / max(1, mark.captureSizePoints.width)
+        let scaleY = CGFloat(height) / max(1, mark.captureSizePoints.height)
         let avgScale = (scaleX + scaleY) * 0.5
 
-        ctx.saveGState()
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-
-        for (number, region) in numberedRegions {
-            guard !region.points.isEmpty else { continue }
+        if !mark.localPoints.isEmpty {
+            ctx.saveGState()
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
 
             let path = CGMutablePath()
-            for (idx, pt) in region.points.enumerated() {
+            for (idx, pt) in mark.localPoints.enumerated() {
                 let scaled = CGPoint(x: pt.x * scaleX, y: pt.y * scaleY)
                 if idx == 0 {
                     path.move(to: scaled)
@@ -127,35 +250,52 @@ enum ScreenCapture {
                 }
             }
 
-            // Wide translucent red glow
-            ctx.addPath(path)
-            ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 0.22, blue: 0.28, alpha: 0.30))
-            ctx.setLineWidth(18.0 * avgScale)
-            ctx.strokePath()
+            switch mark.kind {
+            case .lasso:
+                ctx.addPath(path)
+                ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 0.22, blue: 0.28, alpha: 0.30))
+                ctx.setLineWidth(18.0 * avgScale)
+                ctx.strokePath()
 
-            // Crisp red lasso stroke
-            ctx.addPath(path)
-            ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 0.25, blue: 0.33, alpha: 1.0))
-            ctx.setLineWidth(2.6 * avgScale)
-            ctx.strokePath()
+                ctx.addPath(path)
+                ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 0.25, blue: 0.33, alpha: 1.0))
+                ctx.setLineWidth(2.6 * avgScale)
+                ctx.strokePath()
 
-            // Numbered circular badge
-            let anchor = region.badgeAnchorAppKit
+            case .highlight:
+                ctx.addPath(path)
+                ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 0.88, blue: 0.14, alpha: 0.48))
+                ctx.setLineWidth(28.0 * avgScale)
+                ctx.strokePath()
+            }
+
+            // Numbered badge
+            let anchor = mark.badgeAnchorBottomLeft
             let cx = anchor.x * scaleX
             let cy = anchor.y * scaleY
             let r = 13.0 * avgScale
             let circleRect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
 
-            ctx.setFillColor(CGColor(srgbRed: 1.0, green: 0.25, blue: 0.33, alpha: 1.0))
+            let badgeFill: CGColor
+            let textColor: CGColor
+            switch mark.kind {
+            case .lasso:
+                badgeFill = CGColor(srgbRed: 1.0, green: 0.25, blue: 0.33, alpha: 1.0)
+                textColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            case .highlight:
+                badgeFill = CGColor(srgbRed: 0.96, green: 0.68, blue: 0.05, alpha: 1.0)
+                textColor = CGColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 1.0)
+            }
+
+            ctx.setFillColor(badgeFill)
             ctx.fillEllipse(in: circleRect)
             ctx.setStrokeColor(CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
             ctx.setLineWidth(2.0 * avgScale)
             ctx.strokeEllipse(in: circleRect)
 
-            drawCenteredNumber(number, at: CGPoint(x: cx, y: cy), fontSize: 13.0 * avgScale, in: ctx)
+            drawCenteredNumber(number, at: CGPoint(x: cx, y: cy), fontSize: 13.0 * avgScale, color: textColor, in: ctx)
+            ctx.restoreGState()
         }
-
-        ctx.restoreGState()
 
         guard let out = ctx.makeImage() else {
             throw CaptureError.renderFailed
@@ -163,11 +303,17 @@ enum ScreenCapture {
         return out
     }
 
-    private static func drawCenteredNumber(_ number: Int, at center: CGPoint, fontSize: CGFloat, in ctx: CGContext) {
+    private static func drawCenteredNumber(
+        _ number: Int,
+        at center: CGPoint,
+        fontSize: CGFloat,
+        color: CGColor,
+        in ctx: CGContext
+    ) {
         let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize, nil)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1),
+            .foregroundColor: color,
         ]
         let attrStr = NSAttributedString(string: "\(number)", attributes: attrs)
         let line = CTLineCreateWithAttributedString(attrStr)

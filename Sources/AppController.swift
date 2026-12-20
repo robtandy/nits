@@ -2,50 +2,60 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Owns the main window, menu bar status item, global hotkey, and active AnnotationSession.
-final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+/// Owns the main window, menu bar status item, dual global hotkeys (Lasso + Highlight),
+/// customizable default preset messages, and the active `NitSession`.
+final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
 
     private enum DefaultsKeys {
         static let outputDir = "outputDirectoryPath"
-        static let hotkeyCode = "annotateHotkeyCode"
-        static let hotkeyModifiers = "annotateHotkeyModifiers"
+        static let lassoHotkeyCode = "annotateHotkeyCode"
+        static let lassoHotkeyModifiers = "annotateHotkeyModifiers"
+        static let highlightHotkeyCode = "highlightHotkeyCode"
+        static let highlightHotkeyModifiers = "highlightHotkeyModifiers"
         static let autoCopy = "autoCopyPathOnSave"
     }
 
     private let hotkeyCenter = HotkeyCenter()
     private var statusItem: NSStatusItem?
     private var statusMenuCopyLatestItem: NSMenuItem?
-    private var statusMenuAnnotateItem: NSMenuItem?
+    private var statusMenuLassoItem: NSMenuItem?
+    private var statusMenuHighlightItem: NSMenuItem?
 
     private var window: NSWindow?
-    private var session: AnnotationSession?
+    private var session: NitSession?
     private var toastPanel: SavedToastPanel?
 
     // Preferences
     private var outputDirectory: URL
-    private var hotkeyCode: UInt32
-    private var hotkeyModifiers: UInt32
+    private var lassoHotkeyCode: UInt32
+    private var lassoHotkeyModifiers: UInt32
+    private var highlightHotkeyCode: UInt32
+    private var highlightHotkeyModifiers: UInt32
     private var autoCopyOnSave: Bool
+    private var presets: [String]
 
     // Hotkey capture state
-    private var capturingHotkey = false
+    private var capturingSlot: HotkeyCenter.Slot?
     private var captureMonitor: Any?
 
     // Main window widgets
-    private let annotateButton = NSButton(title: "Annotate Screen", target: nil, action: nil)
-    private let hotkeyButton = NSButton(title: "", target: nil, action: nil)
+    private let lassoButton = NSButton(title: "Lasso Screen", target: nil, action: nil)
+    private let highlightButton = NSButton(title: "Highlight Text", target: nil, action: nil)
+    private let lassoHotkeyButton = NSButton(title: "", target: nil, action: nil)
+    private let highlightHotkeyButton = NSButton(title: "", target: nil, action: nil)
+    private let presetsField = NSTextField(string: "")
     private let folderPathLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton(title: "Choose…", target: nil, action: nil)
     private let revealFolderButton = NSButton(title: "Reveal", target: nil, action: nil)
     private let copyFolderButton = NSButton(title: "Copy Folder Path", target: nil, action: nil)
-    private let copyLatestButton = NSButton(title: "Copy Latest Issue", target: nil, action: nil)
-    private let autoCopyCheckbox = NSButton(checkboxWithTitle: "Auto-copy folder path after saving", target: nil, action: nil)
-    private let issuesCountLabel = NSTextField(labelWithString: "")
+    private let copyLatestButton = NSButton(title: "Copy Latest Nit", target: nil, action: nil)
+    private let autoCopyCheckbox = NSButton(checkboxWithTitle: "Auto-copy folder path after saving a nit", target: nil, action: nil)
+    private let nitsCountLabel = NSTextField(labelWithString: "")
     private let tableView = NSTableView()
     private let statusLabel = NSTextField(labelWithString: "")
     private let privacyButton = NSButton(title: "Open Privacy Settings", target: nil, action: nil)
 
-    private var issues: [SavedIssueSummary] = []
+    private var savedNits: [SavedNitSummary] = []
 
     init(overrideOutputDir: URL? = nil) {
         let defaults = UserDefaults.standard
@@ -54,15 +64,23 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         } else if let saved = defaults.string(forKey: DefaultsKeys.outputDir), !saved.isEmpty {
             self.outputDirectory = URL(fileURLWithPath: saved, isDirectory: true)
         } else {
-            self.outputDirectory = IssueStore.defaultOutputDirectory()
+            self.outputDirectory = NitStore.defaultOutputDirectory()
         }
 
-        if defaults.object(forKey: DefaultsKeys.hotkeyCode) != nil {
-            self.hotkeyCode = UInt32(defaults.integer(forKey: DefaultsKeys.hotkeyCode))
-            self.hotkeyModifiers = UInt32(defaults.integer(forKey: DefaultsKeys.hotkeyModifiers))
+        if defaults.object(forKey: DefaultsKeys.lassoHotkeyCode) != nil {
+            self.lassoHotkeyCode = UInt32(defaults.integer(forKey: DefaultsKeys.lassoHotkeyCode))
+            self.lassoHotkeyModifiers = UInt32(defaults.integer(forKey: DefaultsKeys.lassoHotkeyModifiers))
         } else {
-            self.hotkeyCode = HotkeyCenter.defaultKeyCode
-            self.hotkeyModifiers = HotkeyCenter.defaultModifiers
+            self.lassoHotkeyCode = HotkeyCenter.defaultLassoKeyCode
+            self.lassoHotkeyModifiers = HotkeyCenter.defaultLassoModifiers
+        }
+
+        if defaults.object(forKey: DefaultsKeys.highlightHotkeyCode) != nil {
+            self.highlightHotkeyCode = UInt32(defaults.integer(forKey: DefaultsKeys.highlightHotkeyCode))
+            self.highlightHotkeyModifiers = UInt32(defaults.integer(forKey: DefaultsKeys.highlightHotkeyModifiers))
+        } else {
+            self.highlightHotkeyCode = HotkeyCenter.defaultHighlightKeyCode
+            self.highlightHotkeyModifiers = HotkeyCenter.defaultHighlightModifiers
         }
 
         if defaults.object(forKey: DefaultsKeys.autoCopy) != nil {
@@ -71,37 +89,57 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
             self.autoCopyOnSave = true
         }
 
+        self.presets = PresetMessages.load()
+
         super.init()
 
-        hotkeyCenter.onTrigger = { [weak self] in
-            self?.toggleAnnotationAction()
+        hotkeyCenter.onTrigger = { [weak self] slot in
+            self?.handleHotkeyTrigger(slot)
         }
-        registerGlobalHotkey()
+        registerAllHotkeys()
         setupStatusBarItem()
-        reloadIssues()
+        reloadNits()
     }
 
-    var isAnnotating: Bool { session != nil }
+    // MARK: - Global hotkeys
 
-    // MARK: - Global hotkey
-
-    private func registerGlobalHotkey() {
-        let ok = hotkeyCenter.register(keyCode: hotkeyCode, carbonModifiers: hotkeyModifiers)
+    private func registerAllHotkeys() {
+        let okLasso = hotkeyCenter.register(slot: .lasso, keyCode: lassoHotkeyCode, carbonModifiers: lassoHotkeyModifiers)
+        let okHighlight = hotkeyCenter.register(slot: .highlight, keyCode: highlightHotkeyCode, carbonModifiers: highlightHotkeyModifiers)
         updateHotkeyUI()
-        if !ok {
-            setStatus("Hotkey \(hotkeyDisplayName) is already in use by another app — click it to rebind.", isError: true)
+        if !okLasso {
+            setStatus("Lasso hotkey \(lassoHotkeyDisplayName) is already in use — click it to rebind.", isError: true)
+        } else if !okHighlight {
+            setStatus("Highlight hotkey \(highlightHotkeyDisplayName) is already in use — click it to rebind.", isError: true)
         }
     }
 
-    private var hotkeyDisplayName: String {
-        HotkeyCenter.displayName(keyCode: hotkeyCode, carbonModifiers: hotkeyModifiers)
+    private var lassoHotkeyDisplayName: String {
+        HotkeyCenter.displayName(keyCode: lassoHotkeyCode, carbonModifiers: lassoHotkeyModifiers)
+    }
+
+    private var highlightHotkeyDisplayName: String {
+        HotkeyCenter.displayName(keyCode: highlightHotkeyCode, carbonModifiers: highlightHotkeyModifiers)
     }
 
     private func updateHotkeyUI() {
-        let display = hotkeyDisplayName
-        hotkeyButton.title = capturingHotkey ? "Press keys…" : display
-        annotateButton.title = "Annotate Screen  (\(display))"
-        statusMenuAnnotateItem?.title = "Annotate Screen (\(display))"
+        let lDisplay = lassoHotkeyDisplayName
+        let hDisplay = highlightHotkeyDisplayName
+        lassoHotkeyButton.title = capturingSlot == .lasso ? "Press keys…" : lDisplay
+        highlightHotkeyButton.title = capturingSlot == .highlight ? "Press keys…" : hDisplay
+        lassoButton.title = "Lasso  (\(lDisplay))"
+        highlightButton.title = "Highlight  (\(hDisplay))"
+        statusMenuLassoItem?.title = "Lasso (\(lDisplay))"
+        statusMenuHighlightItem?.title = "Highlight (\(hDisplay))"
+    }
+
+    private func handleHotkeyTrigger(_ slot: HotkeyCenter.Slot) {
+        let tool: AnnotationKind = (slot == .lasso) ? .lasso : .highlight
+        if let active = session {
+            active.triggerTool(tool)
+            return
+        }
+        startNewNit(initialTool: tool)
     }
 
     // MARK: - Menu bar item
@@ -119,14 +157,23 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         }
 
         let menu = NSMenu()
-        let annotateItem = NSMenuItem(
-            title: "Annotate Screen (\(hotkeyDisplayName))",
-            action: #selector(toggleAnnotationAction),
+        let lassoItem = NSMenuItem(
+            title: "Lasso (\(lassoHotkeyDisplayName))",
+            action: #selector(triggerLassoAction),
             keyEquivalent: ""
         )
-        annotateItem.target = self
-        menu.addItem(annotateItem)
-        self.statusMenuAnnotateItem = annotateItem
+        lassoItem.target = self
+        menu.addItem(lassoItem)
+        self.statusMenuLassoItem = lassoItem
+
+        let highlightItem = NSMenuItem(
+            title: "Highlight (\(highlightHotkeyDisplayName))",
+            action: #selector(triggerHighlightAction),
+            keyEquivalent: ""
+        )
+        highlightItem.target = self
+        menu.addItem(highlightItem)
+        self.statusMenuHighlightItem = highlightItem
 
         menu.addItem(.separator())
 
@@ -139,8 +186,8 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         menu.addItem(copyFolderItem)
 
         let copyLatestItem = NSMenuItem(
-            title: "Copy Latest Issue Path",
-            action: #selector(copyLatestIssueAction),
+            title: "Copy Latest Nit Path",
+            action: #selector(copyLatestNitAction),
             keyEquivalent: ""
         )
         copyLatestItem.target = self
@@ -180,20 +227,20 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
 
     func showMainWindow() {
         if let window {
-            reloadIssues()
+            reloadNits()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 470, height: 480),
+            contentRect: NSRect(x: 0, y: 0, width: 510, height: 550),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         w.title = "Nits"
-        w.minSize = NSSize(width: 430, height: 420)
+        w.minSize = NSSize(width: 470, height: 480)
         w.isRestorable = false
         w.center()
         self.window = w
@@ -201,33 +248,64 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         let titleLabel = NSTextField(labelWithString: "Nits")
         titleLabel.font = .systemFont(ofSize: 20, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Draw lassos on any screen, add voice/text notes, and copy the path for a coding agent.")
+        let subtitleLabel = NSTextField(labelWithString: "Capture window or desktop screenshots with numbered lassos and coarse text highlights, attach quick or voice notes, and copy the path for a coding agent.")
         subtitleLabel.font = .systemFont(ofSize: 12)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byWordWrapping
         subtitleLabel.maximumNumberOfLines = 2
 
-        annotateButton.bezelStyle = .rounded
-        annotateButton.controlSize = .large
-        annotateButton.font = .systemFont(ofSize: 13, weight: .semibold)
-        annotateButton.keyEquivalent = "\r"
-        annotateButton.target = self
-        annotateButton.action = #selector(startAnnotationFromWindowAction)
+        lassoButton.bezelStyle = .rounded
+        lassoButton.controlSize = .large
+        lassoButton.font = .systemFont(ofSize: 13, weight: .semibold)
+        lassoButton.keyEquivalent = "\r"
+        lassoButton.target = self
+        lassoButton.action = #selector(startLassoFromWindowAction)
 
-        let hotkeyCaption = NSTextField(labelWithString: "Global hotkey:")
-        hotkeyCaption.font = .systemFont(ofSize: 12)
-        hotkeyCaption.textColor = .secondaryLabelColor
+        highlightButton.bezelStyle = .rounded
+        highlightButton.controlSize = .large
+        highlightButton.font = .systemFont(ofSize: 13, weight: .semibold)
+        highlightButton.target = self
+        highlightButton.action = #selector(startHighlightFromWindowAction)
 
-        hotkeyButton.bezelStyle = .rounded
-        hotkeyButton.controlSize = .small
-        hotkeyButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        hotkeyButton.target = self
-        hotkeyButton.action = #selector(hotkeyButtonClicked)
+        let primaryRow = NSStackView(views: [lassoButton, highlightButton])
+        primaryRow.orientation = .horizontal
+        primaryRow.distribution = .fillEqually
+        primaryRow.spacing = 10
 
-        let hotkeyRow = NSStackView(views: [hotkeyCaption, hotkeyButton])
+        let lassoHKLabel = NSTextField(labelWithString: "Lasso hotkey:")
+        lassoHKLabel.font = .systemFont(ofSize: 12)
+        lassoHKLabel.textColor = .secondaryLabelColor
+
+        lassoHotkeyButton.bezelStyle = .rounded
+        lassoHotkeyButton.controlSize = .small
+        lassoHotkeyButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        lassoHotkeyButton.target = self
+        lassoHotkeyButton.action = #selector(lassoHotkeyButtonClicked)
+
+        let highlightHKLabel = NSTextField(labelWithString: "Highlight hotkey:")
+        highlightHKLabel.font = .systemFont(ofSize: 12)
+        highlightHKLabel.textColor = .secondaryLabelColor
+
+        highlightHotkeyButton.bezelStyle = .rounded
+        highlightHotkeyButton.controlSize = .small
+        highlightHotkeyButton.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        highlightHotkeyButton.target = self
+        highlightHotkeyButton.action = #selector(highlightHotkeyButtonClicked)
+
+        let hotkeyRow = NSStackView(views: [lassoHKLabel, lassoHotkeyButton, highlightHKLabel, highlightHotkeyButton])
         hotkeyRow.orientation = .horizontal
         hotkeyRow.spacing = 8
         hotkeyRow.alignment = .centerY
+
+        // Default quick messages editor
+        let presetsCaption = NSTextField(labelWithString: "Default quick messages (comma-separated):")
+        presetsCaption.font = .systemFont(ofSize: 12, weight: .medium)
+        presetsCaption.textColor = .secondaryLabelColor
+
+        presetsField.stringValue = presets.joined(separator: ", ")
+        presetsField.placeholderString = PresetMessages.builtInDefaults.joined(separator: ", ")
+        presetsField.font = .systemFont(ofSize: 12)
+        presetsField.delegate = self
 
         // Output folder controls
         let folderCaption = NSTextField(labelWithString: "Output folder:")
@@ -260,7 +338,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
 
         copyLatestButton.bezelStyle = .rounded
         copyLatestButton.target = self
-        copyLatestButton.action = #selector(copyLatestIssueAction)
+        copyLatestButton.action = #selector(copyLatestNitAction)
 
         let copyRow = NSStackView(views: [copyFolderButton, copyLatestButton])
         copyRow.orientation = .horizontal
@@ -271,12 +349,12 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         autoCopyCheckbox.target = self
         autoCopyCheckbox.action = #selector(autoCopyToggled)
 
-        // Saved issues list
-        issuesCountLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-        issuesCountLabel.textColor = .secondaryLabelColor
+        // Saved nits list
+        nitsCountLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        nitsCountLabel.textColor = .secondaryLabelColor
 
-        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("IssueCol"))
-        col.title = "Saved Issues (double-click to copy path)"
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("NitCol"))
+        col.title = "Saved Nits (double-click to copy path)"
         tableView.addTableColumn(col)
         tableView.headerView = NSTableHeaderView()
         tableView.rowHeight = 36
@@ -309,22 +387,24 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         let stack = NSStackView(views: [
             titleLabel,
             subtitleLabel,
-            annotateButton,
+            primaryRow,
             hotkeyRow,
+            presetsCaption,
+            presetsField,
             sep1,
             folderCaption,
             folderRow,
             copyRow,
             autoCopyCheckbox,
             sep2,
-            issuesCountLabel,
+            nitsCountLabel,
             tableScroll,
             statusLabel,
             privacyButton,
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 9
+        stack.spacing = 8
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
@@ -337,19 +417,20 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
             stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             stack.topAnchor.constraint(equalTo: container.topAnchor),
             stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            annotateButton.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            primaryRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
+            presetsField.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             sep1.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             sep2.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             folderRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             tableScroll.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
-            tableScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            tableScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 110),
             subtitleLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
             statusLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -36),
         ])
 
         updateHotkeyUI()
         refreshFolderUI()
-        reloadIssues()
+        reloadNits()
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -366,14 +447,14 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         folderPathLabel.toolTip = outputDirectory.path
     }
 
-    private func reloadIssues() {
-        issues = IssueStore.listIssues(in: outputDirectory)
-        let count = issues.count
-        issuesCountLabel.stringValue = count == 0
-            ? "No saved issues yet in \(outputDirectory.lastPathComponent)/"
-            : "\(count) saved issue\(count == 1 ? "" : "s") in \(outputDirectory.lastPathComponent)/"
-        copyLatestButton.isEnabled = !issues.isEmpty
-        statusMenuCopyLatestItem?.isEnabled = !issues.isEmpty
+    private func reloadNits() {
+        savedNits = NitStore.listNits(in: outputDirectory)
+        let count = savedNits.count
+        nitsCountLabel.stringValue = count == 0
+            ? "No saved nits yet in \(outputDirectory.lastPathComponent)/"
+            : "\(count) saved nit\(count == 1 ? "" : "s") in \(outputDirectory.lastPathComponent)/"
+        copyLatestButton.isEnabled = !savedNits.isEmpty
+        statusMenuCopyLatestItem?.isEnabled = !savedNits.isEmpty
         tableView.reloadData()
     }
 
@@ -383,52 +464,78 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         privacyButton.isHidden = !showPrivacy
     }
 
+    // MARK: - Presets editing
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === presetsField else { return }
+        let parsed = PresetMessages.parseCSV(presetsField.stringValue)
+        if !parsed.isEmpty {
+            presets = parsed
+            PresetMessages.save(parsed)
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === presetsField else { return }
+        let parsed = PresetMessages.parseCSV(presetsField.stringValue)
+        presets = parsed.isEmpty ? PresetMessages.builtInDefaults : parsed
+        PresetMessages.save(presets)
+        presetsField.stringValue = presets.joined(separator: ", ")
+    }
+
     // MARK: - Actions
 
     @objc func showMainWindowAction() {
         showMainWindow()
     }
 
-    @objc func startAnnotationFromWindowAction() {
-        // Hide our own window briefly so the user can annotate whatever is behind it
+    @objc func startLassoFromWindowAction() {
         window?.orderOut(nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.beginAnnotation(captureFrontmost: true)
+            self?.triggerToolOrStart(.lasso)
         }
     }
 
-    @objc func toggleAnnotationAction() {
+    @objc func startHighlightFromWindowAction() {
+        window?.orderOut(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.triggerToolOrStart(.highlight)
+        }
+    }
+
+    @objc func triggerLassoAction() {
+        triggerToolOrStart(.lasso)
+    }
+
+    @objc func triggerHighlightAction() {
+        triggerToolOrStart(.highlight)
+    }
+
+    private func triggerToolOrStart(_ tool: AnnotationKind) {
         if let active = session {
-            active.cancel()
-            return
+            active.triggerTool(tool)
+        } else {
+            startNewNit(initialTool: tool)
         }
-        beginAnnotation(captureFrontmost: true)
     }
 
-    private func beginAnnotation(captureFrontmost: Bool) {
-        guard session == nil else { return }
-
-        var appInfo: FrontmostAppInfo?
-        if captureFrontmost, let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            appInfo = FrontmostAppInfo(
-                name: front.localizedName ?? "Unknown App",
-                bundleIdentifier: front.bundleIdentifier
-            )
-        }
-
-        let newSession = AnnotationSession(outputDirectory: outputDirectory, frontmostApp: appInfo)
+    private func startNewNit(initialTool: AnnotationKind) {
+        let newSession = NitSession(
+            outputDirectory: outputDirectory,
+            initialScope: .window,
+            presets: presets
+        )
         newSession.onSaved = { [weak self] result in
             guard let self else { return }
             self.session = nil
-            self.reloadIssues()
+            self.reloadNits()
             if self.autoCopyOnSave {
                 self.copyToClipboard(self.outputDirectory.path)
-                self.setStatus("Saved \(result.id) — folder path copied to clipboard.")
-                self.showToast("Saved \(result.id) · Copied \(self.outputDirectory.lastPathComponent)/ path")
+                self.setStatus("Saved nit \(result.id) — folder path copied to clipboard.")
+                self.showToast("Saved nit \(result.id) · Copied \(self.outputDirectory.lastPathComponent)/ path")
             } else {
-                self.setStatus("Saved \(result.id) to \(self.outputDirectory.path)")
-                self.showToast("Saved \(result.id)")
+                self.setStatus("Saved nit \(result.id) to \(self.outputDirectory.path)")
+                self.showToast("Saved nit \(result.id)")
             }
         }
         newSession.onError = { [weak self] message in
@@ -440,12 +547,12 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
                 self.showMainWindow()
             }
         }
-        newSession.onCancel = { [weak self] in
+        newSession.onDiscard = { [weak self] in
             self?.session = nil
         }
 
         self.session = newSession
-        newSession.begin()
+        newSession.begin(initialTool: initialTool)
     }
 
     @objc private func chooseFolderAction() {
@@ -461,32 +568,32 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
             outputDirectory = url
             UserDefaults.standard.set(url.path, forKey: DefaultsKeys.outputDir)
             refreshFolderUI()
-            reloadIssues()
+            reloadNits()
             setStatus("Output folder set to \(url.path)")
         }
     }
 
     @objc private func revealFolderAction() {
-        try? IssueStore.ensureDirectoryReadme(in: outputDirectory)
+        try? NitStore.ensureDirectoryReadme(in: outputDirectory)
         NSWorkspace.shared.open(outputDirectory)
     }
 
     @objc func copyFolderPathAction() {
-        try? IssueStore.ensureDirectoryReadme(in: outputDirectory)
+        try? NitStore.ensureDirectoryReadme(in: outputDirectory)
         copyToClipboard(outputDirectory.path)
         setStatus("Copied folder path: \(outputDirectory.path)")
         showToast("Copied \(outputDirectory.path)")
     }
 
-    @objc func copyLatestIssueAction() {
-        reloadIssues()
-        guard let latest = issues.first else {
-            setStatus("No saved issues yet.", isError: true)
+    @objc func copyLatestNitAction() {
+        reloadNits()
+        guard let latest = savedNits.first else {
+            setStatus("No saved nits yet.", isError: true)
             return
         }
         copyToClipboard(latest.directoryURL.path)
-        setStatus("Copied latest issue path: \(latest.directoryURL.path)")
-        showToast("Copied \(latest.id) path")
+        setStatus("Copied latest nit path: \(latest.directoryURL.path)")
+        showToast("Copied nit \(latest.id) path")
     }
 
     @objc private func autoCopyToggled() {
@@ -496,11 +603,11 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
 
     @objc private func tableDoubleClicked() {
         let row = tableView.clickedRow
-        guard row >= 0, row < issues.count else { return }
-        let issue = issues[row]
-        copyToClipboard(issue.directoryURL.path)
-        setStatus("Copied issue path: \(issue.directoryURL.path)")
-        showToast("Copied \(issue.id) path")
+        guard row >= 0, row < savedNits.count else { return }
+        let nit = savedNits[row]
+        copyToClipboard(nit.directoryURL.path)
+        setStatus("Copied nit path: \(nit.directoryURL.path)")
+        showToast("Copied nit \(nit.id) path")
     }
 
     @objc private func openPrivacySettingsAction() {
@@ -511,21 +618,32 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
 
     // MARK: - Hotkey rebinding
 
-    @objc private func hotkeyButtonClicked() {
-        if capturingHotkey {
+    @objc private func lassoHotkeyButtonClicked() {
+        beginCapturingHotkey(for: .lasso)
+    }
+
+    @objc private func highlightHotkeyButtonClicked() {
+        beginCapturingHotkey(for: .highlight)
+    }
+
+    private func beginCapturingHotkey(for slot: HotkeyCenter.Slot) {
+        if capturingSlot == slot {
             stopCapturingHotkey()
+            registerAllHotkeys()
             return
         }
-        capturingHotkey = true
-        hotkeyCenter.unregister()
+        stopCapturingHotkey()
+        capturingSlot = slot
+        hotkeyCenter.unregisterAll()
         updateHotkeyUI()
-        setStatus("Press a new key combination (e.g. ⌘⇧-, ⌃⌥N, or F13). Press Esc to cancel.")
+        let label = (slot == .lasso) ? "Lasso" : "Highlight"
+        setStatus("Press a new \(label) hotkey (e.g. ⌘⇧-, ⌘⇧H, or F13). Press Esc to cancel.")
 
         captureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
+            guard let self, let activeSlot = self.capturingSlot else { return event }
             if event.keyCode == 53 { // Esc cancels capture
                 self.stopCapturingHotkey()
-                self.registerGlobalHotkey()
+                self.registerAllHotkeys()
                 self.setStatus("Hotkey unchanged.")
                 return nil
             }
@@ -536,19 +654,38 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
                 self.setStatus("Use a modifier key (⌘/⌥/⌃/⇧) or a function key.", isError: true)
                 return nil
             }
-            self.hotkeyCode = code
-            self.hotkeyModifiers = mods
-            UserDefaults.standard.set(Int(code), forKey: DefaultsKeys.hotkeyCode)
-            UserDefaults.standard.set(Int(mods), forKey: DefaultsKeys.hotkeyModifiers)
+            switch activeSlot {
+            case .lasso:
+                if code == self.highlightHotkeyCode && mods == self.highlightHotkeyModifiers {
+                    NSSound.beep()
+                    self.setStatus("That shortcut is already assigned to Highlight.", isError: true)
+                    return nil
+                }
+                self.lassoHotkeyCode = code
+                self.lassoHotkeyModifiers = mods
+                UserDefaults.standard.set(Int(code), forKey: DefaultsKeys.lassoHotkeyCode)
+                UserDefaults.standard.set(Int(mods), forKey: DefaultsKeys.lassoHotkeyModifiers)
+            case .highlight:
+                if code == self.lassoHotkeyCode && mods == self.lassoHotkeyModifiers {
+                    NSSound.beep()
+                    self.setStatus("That shortcut is already assigned to Lasso.", isError: true)
+                    return nil
+                }
+                self.highlightHotkeyCode = code
+                self.highlightHotkeyModifiers = mods
+                UserDefaults.standard.set(Int(code), forKey: DefaultsKeys.highlightHotkeyCode)
+                UserDefaults.standard.set(Int(mods), forKey: DefaultsKeys.highlightHotkeyModifiers)
+            }
             self.stopCapturingHotkey()
-            self.registerGlobalHotkey()
-            self.setStatus("Global hotkey set to \(self.hotkeyDisplayName).")
+            self.registerAllHotkeys()
+            let updatedName = (activeSlot == .lasso) ? self.lassoHotkeyDisplayName : self.highlightHotkeyDisplayName
+            self.setStatus("\(activeSlot == .lasso ? "Lasso" : "Highlight") hotkey set to \(updatedName).")
             return nil
         }
     }
 
     private func stopCapturingHotkey() {
-        capturingHotkey = false
+        capturingSlot = nil
         if let monitor = captureMonitor {
             NSEvent.removeMonitor(monitor)
             captureMonitor = nil
@@ -574,13 +711,13 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
     // MARK: - NSTableViewDataSource & Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        issues.count
+        savedNits.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row >= 0, row < issues.count else { return nil }
-        let issue = issues[row]
-        let cellID = NSUserInterfaceItemIdentifier("IssueCell")
+        guard row >= 0, row < savedNits.count else { return nil }
+        let nit = savedNits[row]
+        let cellID = NSUserInterfaceItemIdentifier("NitCell")
         let cell: NSTableCellView
         if let reused = tableView.makeView(withIdentifier: cellID, owner: self) as? NSTableCellView {
             cell = reused
@@ -599,10 +736,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
             ])
         }
 
-        let summary = "\(issue.id)  (\(issue.regionCount) lasso\(issue.regionCount == 1 ? "" : "s")) — \(issue.preview)"
-        cell.textField?.stringValue = summary
+        let counts = "\(nit.lassoCount)L/\(nit.highlightCount)H"
+        cell.textField?.stringValue = "\(nit.id)  [\(counts)] — \(nit.preview)"
         cell.textField?.font = .systemFont(ofSize: 12)
-        cell.toolTip = issue.directoryURL.path
+        cell.toolTip = nit.directoryURL.path
         return cell
     }
 
@@ -614,79 +751,84 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         do {
-            let width = 800, height = 600
-            let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
-            guard let ctx = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: sRGB,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                fatalError("Could not allocate test CGContext")
-            }
-            ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.14, blue: 0.18, alpha: 1))
-            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            guard let baseImage = ctx.makeImage() else {
-                fatalError("Could not create test CGImage")
+            func makeBaseImage(r: CGFloat, g: CGFloat, b: CGFloat) -> CGImage {
+                let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+                let ctx = CGContext(
+                    data: nil,
+                    width: 800,
+                    height: 600,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: sRGB,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.setFillColor(CGColor(srgbRed: r, green: g, blue: b, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 0, width: 800, height: 600))
+                return ctx.makeImage()!
             }
 
-            let r1 = LassoRegion(
-                id: "r-1",
+            let m1 = CapturedMark(
+                id: "m-1",
+                kind: .lasso,
+                scope: .window,
                 displayID: 1,
-                screenSize: CGSize(width: 400, height: 300),
+                appName: "Safari",
+                bundleIdentifier: "com.apple.Safari",
+                windowTitle: "Landing Page",
+                captureSizePoints: CGSize(width: 400, height: 300),
                 scale: 2.0,
-                points: [CGPoint(x: 50, y: 200), CGPoint(x: 160, y: 200), CGPoint(x: 160, y: 120), CGPoint(x: 50, y: 120), CGPoint(x: 50, y: 200)]
+                rawImage: makeBaseImage(r: 0.12, g: 0.14, b: 0.18),
+                localPoints: [CGPoint(x: 50, y: 200), CGPoint(x: 160, y: 200), CGPoint(x: 160, y: 120), CGPoint(x: 50, y: 120), CGPoint(x: 50, y: 200)]
             )
-            r1.note.transcript = "Make this button wider and green."
-            r1.note.textNote = "Use #22c55e"
+            m1.note.transcript = "Make this button wider and green."
+            m1.note.textNote = "Use #22c55e"
+
+            let m2 = CapturedMark(
+                id: "m-2",
+                kind: .highlight,
+                scope: .desktop,
+                displayID: 1,
+                appName: "Safari",
+                bundleIdentifier: "com.apple.Safari",
+                windowTitle: "Docs",
+                captureSizePoints: CGSize(width: 400, height: 300),
+                scale: 2.0,
+                rawImage: makeBaseImage(r: 0.96, g: 0.96, b: 0.97),
+                localPoints: [CGPoint(x: 60, y: 70), CGPoint(x: 320, y: 70)]
+            )
+            m2.note.textNote = "Delete this."
 
             let overall = NoteAttachment()
             overall.textNote = "Check spacing on desktop."
 
-            let composited = try ScreenCapture.compositeRegions(
-                onto: baseImage,
-                screenSize: CGSize(width: 400, height: 300),
-                numberedRegions: [(1, r1)]
-            )
-            let png = try ScreenCapture.encodePNG(composited)
-            assert(png.count > 1000, "PNG unexpectedly tiny")
-
-            let saved = try IssueStore.saveIssue(
+            let saved = try NitStore.saveNit(
                 to: tmpDir,
-                frontmostApp: FrontmostAppInfo(name: "Safari", bundleIdentifier: "com.apple.Safari"),
-                screenshots: [
-                    IssueStore.ScreenshotInput(
-                        filename: "screenshot.png",
-                        displayID: 1,
-                        widthPoints: 400,
-                        heightPoints: 300,
-                        scale: 2.0,
-                        pngData: png
-                    )
-                ],
-                screenshotNameByDisplay: [1: "screenshot.png"],
                 overall: overall,
-                regions: [r1]
+                marks: [m1, m2]
             )
 
             let fm = FileManager.default
             assert(fm.fileExists(atPath: tmpDir.appendingPathComponent("README.md").path))
             assert(fm.fileExists(atPath: saved.markdownURL.path))
-            assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("issue.json").path))
-            assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("screenshot.png").path))
+            assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("nit.json").path))
+            assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("mark-01-lasso.png").path))
+            assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("mark-02-highlight.png").path))
 
             let md = try String(contentsOf: saved.markdownURL, encoding: .utf8)
+            assert(md.contains("# Nit \(saved.id)"))
+            assert(md.contains("### Mark 1 (Lasso)"))
+            assert(md.contains("mark-01-lasso.png"))
+            assert(md.contains("### Mark 2 (Highlight)"))
+            assert(md.contains("mark-02-highlight.png"))
             assert(md.contains("Make this button wider and green."))
-            assert(md.contains("Use #22c55e"))
-            assert(md.contains("Safari"))
+            assert(md.contains("Delete this."))
+            assert(md.contains("Window capture"))
+            assert(md.contains("Desktop capture"))
 
-            let listed = IssueStore.listIssues(in: tmpDir)
-            assert(listed.count == 1 && listed[0].id == saved.id)
+            let listed = NitStore.listNits(in: tmpDir)
+            assert(listed.count == 1 && listed[0].id == saved.id && listed[0].lassoCount == 1 && listed[0].highlightCount == 1)
 
-            print("SELFTEST-OK (\(saved.id), \(png.count) bytes PNG)")
+            print("SELFTEST-OK (\(saved.id), 1 lasso + 1 highlight, per-mark screenshots verified)")
             exit(0)
         } catch {
             FileHandle.standardError.write("SELFTEST-FAIL: \(error)\n".data(using: .utf8)!)

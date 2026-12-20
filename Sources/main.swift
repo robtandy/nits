@@ -94,13 +94,21 @@ enum MainMenu {
 
         let actionsMenuItem = NSMenuItem(title: "Actions", action: nil, keyEquivalent: "")
         let actionsMenu = NSMenu(title: "Actions")
-        let annotateItem = actionsMenu.addItem(
-            withTitle: "Annotate Screen",
-            action: #selector(AppController.toggleAnnotationAction),
+        let lassoItem = actionsMenu.addItem(
+            withTitle: "Lasso Screen",
+            action: #selector(AppController.triggerLassoAction),
             keyEquivalent: "-"
         )
-        annotateItem.keyEquivalentModifierMask = [.command, .shift]
-        annotateItem.target = controller
+        lassoItem.keyEquivalentModifierMask = [.command, .shift]
+        lassoItem.target = controller
+
+        let highlightItem = actionsMenu.addItem(
+            withTitle: "Highlight Text",
+            action: #selector(AppController.triggerHighlightAction),
+            keyEquivalent: "h"
+        )
+        highlightItem.keyEquivalentModifierMask = [.command, .shift]
+        highlightItem.target = controller
 
         let copyFolderItem = actionsMenu.addItem(
             withTitle: "Copy Folder Path",
@@ -111,8 +119,8 @@ enum MainMenu {
         copyFolderItem.target = controller
 
         let copyLatestItem = actionsMenu.addItem(
-            withTitle: "Copy Latest Issue Path",
-            action: #selector(AppController.copyLatestIssueAction),
+            withTitle: "Copy Latest Nit Path",
+            action: #selector(AppController.copyLatestNitAction),
             keyEquivalent: "l"
         )
         copyLatestItem.keyEquivalentModifierMask = [.command, .shift]

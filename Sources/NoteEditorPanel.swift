@@ -1,15 +1,16 @@
 import AppKit
 import Foundation
 
-/// Floating HUD panel shown above the annotation overlay to record a voice note
-/// (transcribed on-device via Apple Speech) and/or type a text note for either
-/// a lasso region or the overall issue.
+/// Floating HUD panel shown above the annotation overlay to pick a quick preset
+/// message (e.g. "Delete this."), record a voice note (transcribed on-device
+/// via Apple Speech), and/or type a custom note for a region or the overall issue.
 final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     private let attachment: NoteAttachment
+    private let presets: [String]
     private let voiceRecorder = VoiceNoteRecorder()
     private var recordingTimer: Timer?
     private var didFinish = false
@@ -21,17 +22,25 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
     private let voiceStatusLabel = NSTextField(labelWithString: "")
     private let transcriptBox = NSTextField(wrappingLabelWithString: "")
     private let textView = NSTextView()
-    private let deleteRegionButton = NSButton(title: "Delete Lasso", target: nil, action: nil)
+    private let deleteRegionButton = NSButton(title: "Delete", target: nil, action: nil)
     private let doneButton = NSButton(title: "Done", target: nil, action: nil)
 
     var onChange: (() -> Void)?
     var onDeleteRegion: (() -> Void)?
     var onClose: (() -> Void)?
 
-    init(title: String, attachment: NoteAttachment, showDeleteRegion: Bool, anchorPoint: NSPoint, on screen: NSScreen) {
+    init(
+        title: String,
+        attachment: NoteAttachment,
+        presets: [String],
+        deleteButtonTitle: String?,
+        anchorPoint: NSPoint,
+        on screen: NSScreen
+    ) {
         self.attachment = attachment
+        self.presets = presets
 
-        let size = NSSize(width: 420, height: 320)
+        let size = NSSize(width: 450, height: 390)
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable, .hudWindow, .utilityWindow],
@@ -48,12 +57,12 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         self.appearance = NSAppearance(named: .darkAqua)
         self.delegate = self
 
-        buildUI(title: title, showDeleteRegion: showDeleteRegion)
+        buildUI(title: title, deleteButtonTitle: deleteButtonTitle)
         positionPanel(near: anchorPoint, on: screen, size: size)
         refreshUI()
     }
 
-    private func buildUI(title: String, showDeleteRegion: Bool) {
+    private func buildUI(title: String, deleteButtonTitle: String?) {
         let root = NSVisualEffectView()
         root.material = .hudWindow
         root.blendingMode = .behindWindow
@@ -63,6 +72,13 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
         titleLabel.textColor = .white
+
+        // Quick preset message chips (1-click apply & close)
+        let presetHeader = NSTextField(labelWithString: "QUICK MESSAGES (CLICK TO APPLY)")
+        presetHeader.font = .systemFont(ofSize: 10, weight: .bold)
+        presetHeader.textColor = .secondaryLabelColor
+
+        let presetContainer = buildPresetRows()
 
         let voiceHeader = NSTextField(labelWithString: "VOICE NOTE (ON-DEVICE SPEECH-TO-TEXT)")
         voiceHeader.font = .systemFont(ofSize: 10, weight: .bold)
@@ -90,13 +106,13 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         voiceStatusLabel.textColor = .secondaryLabelColor
         voiceStatusLabel.lineBreakMode = .byWordWrapping
         voiceStatusLabel.maximumNumberOfLines = 2
-        voiceStatusLabel.preferredMaxLayoutWidth = 384
+        voiceStatusLabel.preferredMaxLayoutWidth = 414
 
         transcriptBox.font = .systemFont(ofSize: 12)
         transcriptBox.textColor = NSColor(calibratedRed: 0.78, green: 0.96, blue: 0.85, alpha: 1)
         transcriptBox.maximumNumberOfLines = 4
         transcriptBox.lineBreakMode = .byWordWrapping
-        transcriptBox.preferredMaxLayoutWidth = 384
+        transcriptBox.preferredMaxLayoutWidth = 414
 
         let noteHeader = NSTextField(labelWithString: "TYPED NOTE (OPTIONAL)")
         noteHeader.font = .systemFont(ofSize: 10, weight: .bold)
@@ -122,12 +138,17 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
         textView.delegate = self
         scrollView.documentView = textView
 
+        if let deleteTitle = deleteButtonTitle {
+            deleteRegionButton.title = deleteTitle
+            deleteRegionButton.isHidden = false
+        } else {
+            deleteRegionButton.isHidden = true
+        }
         deleteRegionButton.bezelStyle = .rounded
         deleteRegionButton.controlSize = .small
         deleteRegionButton.contentTintColor = .systemRed
         deleteRegionButton.target = self
         deleteRegionButton.action = #selector(deleteRegionClicked)
-        deleteRegionButton.isHidden = !showDeleteRegion
 
         let hint = NSTextField(labelWithString: "⌘↩ Done")
         hint.font = .systemFont(ofSize: 11)
@@ -148,6 +169,8 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
 
         let stack = NSStackView(views: [
             titleLabel,
+            presetHeader,
+            presetContainer,
             voiceHeader,
             voiceRow,
             voiceStatusLabel,
@@ -171,9 +194,54 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
             stack.topAnchor.constraint(equalTo: root.topAnchor),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             scrollView.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
-            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 82),
+            scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 78),
             footer.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
         ])
+    }
+
+    /// Arranges preset buttons into tidy wrapped rows (~410pt wide).
+    private func buildPresetRows() -> NSStackView {
+        let rowsStack = NSStackView()
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 5
+
+        let maxRowWidth: CGFloat = 410
+        var currentRowButtons: [NSButton] = []
+        var currentWidth: CGFloat = 0
+
+        for (index, message) in presets.enumerated() {
+            let btn = NSButton(title: message, target: self, action: #selector(presetButtonClicked(_:)))
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            btn.font = .systemFont(ofSize: 11, weight: .medium)
+            btn.tag = index
+            if message.lowercased().contains("delete") {
+                btn.contentTintColor = .systemRed
+            }
+            btn.sizeToFit()
+            let w = btn.frame.width + 6
+
+            if !currentRowButtons.isEmpty && currentWidth + w > maxRowWidth {
+                let row = NSStackView(views: currentRowButtons)
+                row.orientation = .horizontal
+                row.spacing = 6
+                rowsStack.addArrangedSubview(row)
+                currentRowButtons = []
+                currentWidth = 0
+            }
+            currentRowButtons.append(btn)
+            currentWidth += w
+        }
+
+        if !currentRowButtons.isEmpty {
+            let row = NSStackView(views: currentRowButtons)
+            row.orientation = .horizontal
+            row.spacing = 6
+            rowsStack.addArrangedSubview(row)
+        }
+
+        return rowsStack
     }
 
     private func positionPanel(near anchor: NSPoint, on screen: NSScreen, size: NSSize) {
@@ -217,6 +285,15 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
 
     // MARK: - Actions
 
+    @objc private func presetButtonClicked(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0, idx < presets.count else { return }
+        let msg = presets[idx]
+        textView.string = msg
+        attachment.textNote = msg
+        finishAndClose()
+    }
+
     @objc private func toggleRecordClicked() {
         if voiceRecorder.isRecording {
             stopAndTranscribe()
@@ -258,7 +335,6 @@ final class NoteEditorPanel: NSPanel, NSTextViewDelegate, NSWindowDelegate {
 
         VoiceNoteRecorder.transcribe(url: url) { [weak self] text, error in
             guard let self else { return }
-            // Ignore stale callbacks if user deleted or re-recorded audio
             guard self.attachment.audioURL == url else { return }
             self.attachment.isTranscribing = false
             self.attachment.transcript = text
