@@ -329,7 +329,12 @@ enum NitStore {
             lines.append("")
             lines.append("## Overall Note")
             lines.append("")
-            if !ov.transcript.isEmpty {
+            if !ov.textNote.isEmpty {
+                let label = ov.audioFile.map { "**Note** (from `\($0)`):" } ?? "**Note:**"
+                lines.append(label)
+                lines.append(quoteBlock(ov.textNote))
+                lines.append("")
+            } else if !ov.transcript.isEmpty {
                 let label = ov.audioFile.map { "**Voice transcript** (`\($0)`):" } ?? "**Voice transcript:**"
                 lines.append(label)
                 lines.append(quoteBlock(ov.transcript))
@@ -337,11 +342,6 @@ enum NitStore {
             } else if let af = ov.audioFile {
                 let suffix = ov.transcriptError.map { " — transcription note: \($0)" } ?? " — (empty transcript)"
                 lines.append("**Voice audio:** `\(af)`\(suffix)")
-                lines.append("")
-            }
-            if !ov.textNote.isEmpty {
-                lines.append("**Note:**")
-                lines.append(quoteBlock(ov.textNote))
                 lines.append("")
             }
         }
@@ -370,7 +370,19 @@ enum NitStore {
                     lines.append("- **Context:** \(ctxParts.joined(separator: " — "))")
                 }
 
-                if !m.transcript.isEmpty {
+                if !m.textNote.isEmpty {
+                    let label = m.audioFile.map { "- **Note** (`\($0)`):" } ?? "- **Note:**"
+                    lines.append(label)
+                    for q in quoteBlock(m.textNote).split(separator: "\n", omittingEmptySubsequences: false) {
+                        lines.append("  \(q)")
+                    }
+                    if !m.transcript.isEmpty && !m.textNote.contains(m.transcript) {
+                        lines.append("- **Voice transcript:**")
+                        for q in quoteBlock(m.transcript).split(separator: "\n", omittingEmptySubsequences: false) {
+                            lines.append("  \(q)")
+                        }
+                    }
+                } else if !m.transcript.isEmpty {
                     let label = m.audioFile.map { "- **Voice transcript** (`\($0)`):" } ?? "- **Voice transcript:**"
                     lines.append(label)
                     for q in quoteBlock(m.transcript).split(separator: "\n", omittingEmptySubsequences: false) {
@@ -379,16 +391,7 @@ enum NitStore {
                 } else if let af = m.audioFile {
                     let suffix = m.transcriptError.map { " (transcription note: \($0))" } ?? " (empty transcript)"
                     lines.append("- **Voice audio:** `\(af)`\(suffix)")
-                }
-
-                if !m.textNote.isEmpty {
-                    lines.append("- **Note:**")
-                    for q in quoteBlock(m.textNote).split(separator: "\n", omittingEmptySubsequences: false) {
-                        lines.append("  \(q)")
-                    }
-                }
-
-                if m.transcript.isEmpty && m.audioFile == nil && m.textNote.isEmpty {
+                } else {
                     lines.append("- *(Visual highlight only — no attached note)*")
                 }
 

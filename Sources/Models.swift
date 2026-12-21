@@ -86,10 +86,10 @@ final class NoteAttachment {
     }
 
     var shortLabel: String? {
-        let t = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !t.isEmpty { return t }
         let n = textNote.trimmingCharacters(in: .whitespacesAndNewlines)
         if !n.isEmpty { return n }
+        let t = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
         if audioURL != nil { return "Voice note" }
         return nil
     }

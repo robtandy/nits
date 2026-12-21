@@ -56,8 +56,8 @@ nits-found/
 
 On first use, macOS prompts for **Screen & System Audio Recording** (screenshots) and **Microphone** (voice notes).
 
-- **Local `whisper.cpp` (preferred):** If `whisper-cli` (`brew install whisper-cpp`) and a `ggml-*.bin` model (e.g. `ggml-base.en.bin` in `~/Library/Application Support/pywhispercpp/models/` or `~/.cache/whisper/`) are installed, Nits transcribes locally in ~1s — even when macOS Siri & Dictation are disabled.
-- **Apple Speech fallback:** If `whisper-cli` isn't installed, Nits falls back to macOS on-device `SFSpeechRecognizer` (requires Dictation enabled in System Settings → Keyboard).
+- **Bundled `whisper.cpp` (MIT, zero external installs):** `make` bundles a self-contained `whisper-cli` + `ggml` libraries directly inside `Nits.app/Contents/Resources/whisper/`. On a fresh Mac, Nits automatically downloads the open-source `ggml-base.en.bin` model (~148 MB) once into `~/Library/Application Support/nits/models/` on first voice note — works 100% offline with Siri & Dictation disabled.
+- **Voice → Text Box:** Transcribed speech drops straight into the note text box so you can edit it immediately.
 
 If you rebuild an unsigned binary and macOS stops allowing capture, reset the grant and relaunch:
 

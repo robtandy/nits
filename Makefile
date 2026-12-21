@@ -20,7 +20,7 @@ APP   := $(BUILD)/$(APP_NAME).app
 SRCS  := $(wildcard Sources/*.swift)
 ARCH  := $(shell uname -m)
 
-.PHONY: all app universal release install reset-perms clean smoke selftest
+.PHONY: all app universal release install reset-perms clean distclean smoke selftest
 
 all: app
 
@@ -36,6 +36,7 @@ $(APP): $(BUILD)/$(APP_NAME) $(BUILD)/AppIcon.icns App/Info.plist
 	     -e 's|@BUNDLE_ID@|$(BUNDLE_ID)|g' \
 	     -e 's|@VERSION@|$(VERSION)|g' App/Info.plist > $(APP)/Contents/Info.plist
 	@if [ -f $(BUILD)/AppIcon.icns ]; then cp $(BUILD)/AppIcon.icns $(APP)/Contents/Resources/AppIcon.icns; fi
+	@sh Scripts/bundle-whisper.sh $(APP) $(ARCH) $(MIN_MACOS)
 	@codesign --force --sign - $(APP)
 	@echo "Built $(APP)"
 
@@ -85,4 +86,7 @@ $(BUILD)/AppIcon.icns: Scripts/IconGen.swift
 	iconutil -c icns -o $@ $(BUILD)/AppIcon.iconset
 
 clean:
+	rm -rf $(APP) $(BUILD)/$(APP_NAME) $(BUILD)/$(APP_NAME)-* $(BUILD)/AppIcon* $(BUILD)/icon-1024.png $(DIST)
+
+distclean:
 	rm -rf $(BUILD) $(DIST)

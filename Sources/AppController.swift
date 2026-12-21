@@ -59,6 +59,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var drawerTarget: DrawerTarget? = nil
     private var isSettingsExpanded = false
     private var isProgrammaticallyUpdatingText = false
+    private var transcriptionStatusText: String? = nil
     private var savedNits: [SavedNitSummary] = []
 
     // Dynamic layout constraints
@@ -1003,18 +1004,13 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             playButton.title = voiceRecorder.isPlaying ? "■ Stop" : "▶ Play"
             deleteAudioButton.isHidden = !hasAudio
 
-            let cleanTranscript = attachment.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
             if attachment.isTranscribing {
-                voiceFeedbackLabel.stringValue = "Transcribing…"
+                voiceFeedbackLabel.stringValue = transcriptionStatusText ?? "Transcribing…"
                 voiceFeedbackLabel.textColor = .secondaryLabelColor
                 voiceFeedbackLabel.isHidden = false
             } else if let err = attachment.transcriptError, !err.isEmpty {
                 voiceFeedbackLabel.stringValue = err
                 voiceFeedbackLabel.textColor = .systemOrange
-                voiceFeedbackLabel.isHidden = false
-            } else if !cleanTranscript.isEmpty {
-                voiceFeedbackLabel.stringValue = "“\(cleanTranscript)”"
-                voiceFeedbackLabel.textColor = .labelColor
                 voiceFeedbackLabel.isHidden = false
             } else {
                 voiceFeedbackLabel.stringValue = ""
@@ -1112,16 +1108,36 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         targetAtt.audioDuration = duration
         targetAtt.isTranscribing = true
         targetAtt.transcriptError = nil
+        transcriptionStatusText = "Transcribing…"
         syncUIWithSession()
 
-        VoiceNoteRecorder.transcribe(url: url) { [weak self] text, error in
-            guard let self else { return }
-            guard targetAtt.audioURL == url else { return }
-            targetAtt.isTranscribing = false
-            targetAtt.transcript = text
-            targetAtt.transcriptError = error
-            self.syncUIWithSession()
-        }
+        VoiceNoteRecorder.transcribe(
+            url: url,
+            onStatus: { [weak self] status in
+                DispatchQueue.main.async {
+                    guard let self, targetAtt.audioURL == url else { return }
+                    self.transcriptionStatusText = status
+                    self.syncUIWithSession()
+                }
+            },
+            completion: { [weak self] text, error in
+                guard let self else { return }
+                guard targetAtt.audioURL == url else { return }
+                targetAtt.isTranscribing = false
+                targetAtt.transcript = text
+                targetAtt.transcriptError = error
+                self.transcriptionStatusText = nil
+                if !text.isEmpty {
+                    let existing = targetAtt.textNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if existing.isEmpty {
+                        targetAtt.textNote = text
+                    } else {
+                        targetAtt.textNote = existing + "\n" + text
+                    }
+                }
+                self.syncUIWithSession()
+            }
+        )
     }
 
     @objc private func togglePlayAction() {

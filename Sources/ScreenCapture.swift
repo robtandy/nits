@@ -51,12 +51,14 @@ enum ScreenCapture {
 
     /// Captures a clean Retina screenshot for one lasso or highlight stroke.
     /// When `scope == .window`, finds the top-most normal app window under the stroke
-    /// and captures its frame (falling back to `.desktop` if none is hit).
+    /// (including Nits' own main window if lassoed!) while excluding only the transient
+    /// drawing overlay windows in `excludedWindowIDs`.
     static func captureMark(
         scope: CaptureScope,
         screen: NSScreen,
         strokePointsAppKit: [CGPoint],
-        kind: AnnotationKind
+        kind: AnnotationKind,
+        excludedWindowIDs: Set<CGWindowID> = []
     ) async throws -> MarkCaptureOutput {
         let shareable: SCShareableContent
         do {
@@ -76,7 +78,6 @@ enum ScreenCapture {
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? screen.frame.height
         let scale = screen.backingScaleFactor
-        let myPID = ProcessInfo.processInfo.processIdentifier
 
         // Convert stroke points from display-local AppKit (bottom-left origin) -> global CG (top-left origin)
         let cgPoints: [CGPoint] = strokePointsAppKit.map { pt in
@@ -105,7 +106,7 @@ enum ScreenCapture {
         var windowTitle: String?
 
         if scope == .window,
-           let targetWin = findTopWindow(under: strokeBoundsCG, in: shareable.windows, excludingPID: myPID) {
+           let targetWin = findTopWindow(under: strokeBoundsCG, in: shareable.windows, excludingWindowIDs: excludedWindowIDs) {
             let clamped = targetWin.frame.intersection(display.frame)
             if !clamped.isNull && clamped.width >= 40 && clamped.height >= 40 {
                 captureFrameCG = clamped
@@ -114,7 +115,7 @@ enum ScreenCapture {
                 bundleIdentifier = targetWin.owningApplication?.bundleIdentifier
                 windowTitle = targetWin.title
             }
-        } else if let topWin = findTopWindow(under: strokeBoundsCG, in: shareable.windows, excludingPID: myPID) {
+        } else if let topWin = findTopWindow(under: strokeBoundsCG, in: shareable.windows, excludingWindowIDs: excludedWindowIDs) {
             // Even in Desktop mode, record which app/window was underneath for agent context
             appName = topWin.owningApplication?.applicationName
             bundleIdentifier = topWin.owningApplication?.bundleIdentifier
@@ -134,11 +135,10 @@ enum ScreenCapture {
             throw CaptureError.captureFailed("Target capture rect is empty.")
         }
 
-        let excludedApps = shareable.applications.filter { $0.processID == myPID }
+        let excludedSCWindows = shareable.windows.filter { excludedWindowIDs.contains($0.windowID) }
         let filter = SCContentFilter(
             display: display,
-            excludingApplications: excludedApps,
-            exceptingWindows: []
+            excludingWindows: excludedSCWindows
         )
 
         let config = SCStreamConfiguration()
@@ -181,26 +181,29 @@ enum ScreenCapture {
     }
 
     /// Uses CGWindowListCopyWindowInfo (strict front-to-back z-order) to find the top-most
-    /// normal application window underneath `strokeBoundsCG`, then returns the matching SCWindow.
+    /// visible application window underneath `strokeBoundsCG` (including floating Nits window
+    /// if the user draws a nit on Nits itself, while skipping transient drawing overlays).
     private static func findTopWindow(
         under strokeBoundsCG: CGRect,
         in scWindows: [SCWindow],
-        excludingPID myPID: pid_t
+        excludingWindowIDs: Set<CGWindowID>
     ) -> SCWindow? {
+        // Normal windows have layer 0; floating utility/main windows (like Nits while active) have layer 3
+        let allowedLayers: Set<Int> = [0, 3]
         let scByID: [CGWindowID: SCWindow] = Dictionary(
             uniqueKeysWithValues: scWindows
-                .filter { $0.isOnScreen && $0.windowLayer == 0 && $0.owningApplication?.processID != myPID }
+                .filter { $0.isOnScreen && allowedLayers.contains($0.windowLayer) && !excludingWindowIDs.contains($0.windowID) }
                 .map { ($0.windowID, $0) }
         )
 
         let center = CGPoint(x: strokeBoundsCG.midX, y: strokeBoundsCG.midY)
 
         if let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            // First pass: front-most normal window containing the stroke center
+            // First pass: front-most window containing the stroke center
             for info in infoList {
-                guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
-                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
+                guard let layer = info[kCGWindowLayer as String] as? Int, allowedLayers.contains(layer),
                       let num = info[kCGWindowNumber as String] as? CGWindowID,
+                      !excludingWindowIDs.contains(num),
                       let scWin = scByID[num] else {
                     continue
                 }
@@ -208,11 +211,11 @@ enum ScreenCapture {
                     return scWin
                 }
             }
-            // Second pass: front-most normal window intersecting the stroke bounds
+            // Second pass: front-most window intersecting the stroke bounds
             for info in infoList {
-                guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
-                      let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != myPID,
+                guard let layer = info[kCGWindowLayer as String] as? Int, allowedLayers.contains(layer),
                       let num = info[kCGWindowNumber as String] as? CGWindowID,
+                      !excludingWindowIDs.contains(num),
                       let scWin = scByID[num] else {
                     continue
                 }
@@ -222,10 +225,9 @@ enum ScreenCapture {
             }
         }
 
-        // Fallback to SCShareableContent order
         return scWindows.first {
-            $0.isOnScreen && $0.windowLayer == 0
-                && $0.owningApplication?.processID != myPID
+            $0.isOnScreen && allowedLayers.contains($0.windowLayer)
+                && !excludingWindowIDs.contains($0.windowID)
                 && $0.frame.width >= 50 && $0.frame.height >= 50
                 && $0.frame.intersects(strokeBoundsCG)
         }

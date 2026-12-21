@@ -104,6 +104,9 @@ final class NitSession: NSObject {
         activeScreen = screen
         busyStatus = "Capturing…"
 
+        let canvasIDs: Set<CGWindowID> = Set(
+            canvases.values.compactMap { $0.window.windowNumber > 0 ? CGWindowID($0.window.windowNumber) : nil }
+        )
         stopDrawing()
         onStateChanged?()
 
@@ -111,12 +114,15 @@ final class NitSession: NSObject {
         let stamp = defaultStamp
 
         Task { @MainActor in
+            // Allow WindowServer one frame to remove the drawing overlay completely
+            try? await Task.sleep(nanoseconds: 40_000_000)
             do {
                 let captured = try await ScreenCapture.captureMark(
                     scope: scope,
                     screen: screen,
                     strokePointsAppKit: points,
-                    kind: tool
+                    kind: tool,
+                    excludedWindowIDs: canvasIDs
                 )
 
                 self.markCounter += 1
