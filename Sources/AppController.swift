@@ -60,6 +60,7 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     // Dynamic layout constraints
     private var marksScrollHeightConstraint: NSLayoutConstraint?
     private var drawerWidthConstraint: NSLayoutConstraint?
+    private var noteScrollHeightConstraint: NSLayoutConstraint?
 
     // Main column widgets
     private let leftStack = NSStackView()
@@ -98,6 +99,7 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private let presetRowsContainer = NSStackView()
     private let recordButton = NSButton(title: "● Record", target: nil, action: nil)
     private let voiceFeedbackLabel = NSTextField(wrappingLabelWithString: "")
+    private let noteScrollView = NSScrollView()
     private let noteTextView = NSTextView()
     private let deleteMarkButton = NSButton(title: "Delete", target: nil, action: nil)
 
@@ -695,12 +697,12 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         voiceFeedbackLabel.preferredMaxLayoutWidth = drawerContentWidth
         voiceFeedbackLabel.isHidden = true
 
-        let noteScroll = NSScrollView()
-        noteScroll.hasVerticalScroller = true
-        noteScroll.borderType = .bezelBorder
-        noteScroll.drawsBackground = true
-        noteScroll.backgroundColor = .textBackgroundColor
-        noteScroll.translatesAutoresizingMaskIntoConstraints = false
+        noteScrollView.hasVerticalScroller = false
+        noteScrollView.autohidesScrollers = false
+        noteScrollView.borderType = .bezelBorder
+        noteScrollView.drawsBackground = true
+        noteScrollView.backgroundColor = .textBackgroundColor
+        noteScrollView.translatesAutoresizingMaskIntoConstraints = false
 
         noteTextView.isRichText = false
         noteTextView.font = .systemFont(ofSize: 12)
@@ -711,8 +713,10 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         noteTextView.isHorizontallyResizable = false
         noteTextView.autoresizingMask = [.width]
         noteTextView.textContainerInset = NSSize(width: 6, height: 5)
+        noteTextView.textContainer?.widthTracksTextView = true
+        noteTextView.textContainer?.containerSize = NSSize(width: drawerContentWidth - 16, height: .greatestFiniteMagnitude)
         noteTextView.delegate = self
-        noteScroll.documentView = noteTextView
+        noteScrollView.documentView = noteTextView
 
         drawerStack.orientation = .vertical
         drawerStack.alignment = .leading
@@ -720,12 +724,15 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         drawerStack.detachesHiddenViews = true
         drawerStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 14, right: 14)
         drawerStack.translatesAutoresizingMaskIntoConstraints = false
-        for v in [headerRow, imageFrame, presetRowsContainer, voiceRow, voiceFeedbackLabel, noteScroll] as [NSView] {
+        for v in [headerRow, imageFrame, presetRowsContainer, voiceRow, voiceFeedbackLabel, noteScrollView] as [NSView] {
             drawerStack.addArrangedSubview(v)
         }
 
         drawerContainer.addSubview(vDivider)
         drawerContainer.addSubview(drawerStack)
+
+        let nshc = noteScrollView.heightAnchor.constraint(equalToConstant: 68)
+        noteScrollHeightConstraint = nshc
 
         NSLayoutConstraint.activate([
             vDivider.leadingAnchor.constraint(equalTo: drawerContainer.leadingAnchor),
@@ -743,8 +750,8 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             imageFrame.heightAnchor.constraint(equalToConstant: 205),
             voiceRow.widthAnchor.constraint(equalToConstant: drawerContentWidth),
             voiceFeedbackLabel.widthAnchor.constraint(equalToConstant: drawerContentWidth),
-            noteScroll.widthAnchor.constraint(equalToConstant: drawerContentWidth),
-            noteScroll.heightAnchor.constraint(equalToConstant: 68),
+            noteScrollView.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            nshc,
         ])
 
         return drawerContainer
@@ -905,6 +912,7 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             noteTextView.string = attachment.textNote
             isProgrammaticallyUpdatingText = false
         }
+        updateNoteTextBoxHeight(resizeWindow: false)
 
         let isRecForThis = voiceRecorder.isRecording && (recordingTargetAttachment === attachment)
         if isRecForThis {
@@ -1118,12 +1126,52 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         removePresetButton.isEnabled = (presetsTableView.selectedRow >= 0 && presets.count > 1)
     }
 
+    private func updateNoteTextBoxHeight(resizeWindow: Bool, animated: Bool = false) {
+        guard let layoutManager = noteTextView.layoutManager,
+              let textContainer = noteTextView.textContainer else { return }
+
+        let screenHeight = (window?.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame.height
+        let minHeight: CGFloat = 68
+        let maxHeight: CGFloat = max(minHeight, floor(screenHeight * 0.5))
+
+        // Ensure text container width matches current scroll clip width
+        let clipWidth = noteScrollView.contentView.bounds.width
+        let targetTextWidth = clipWidth > 40 ? clipWidth : (drawerWidth - 44)
+        if abs(textContainer.containerSize.width - targetTextWidth) > 1 {
+            textContainer.containerSize = NSSize(width: targetTextWidth, height: .greatestFiniteMagnitude)
+        }
+
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let insets = noteTextView.textContainerInset.height * 2
+        let neededHeight = ceil(used.height + insets + 8)
+
+        let clampedHeight = min(max(minHeight, neededHeight), maxHeight)
+        let needsScroll = neededHeight > maxHeight
+
+        if noteScrollView.hasVerticalScroller != needsScroll {
+            noteScrollView.hasVerticalScroller = needsScroll
+        }
+
+        let changed = abs((noteScrollHeightConstraint?.constant ?? minHeight) - clampedHeight) > 0.5
+        if changed {
+            noteScrollHeightConstraint?.constant = clampedHeight
+            if resizeWindow {
+                resizeWindowToFit(animated: animated)
+            }
+        }
+        if needsScroll {
+            noteTextView.scrollRangeToVisible(noteTextView.selectedRange())
+        }
+    }
+
     func textDidChange(_ notification: Notification) {
         guard !isProgrammaticallyUpdatingText,
               (notification.object as? NSTextView) === noteTextView,
               let (idx, mark) = activeMark() else { return }
         mark.note.textNote = noteTextView.string
         marksTableView.reloadData(forRowIndexes: IndexSet(integer: idx), columnIndexes: IndexSet(integer: 0))
+        updateNoteTextBoxHeight(resizeWindow: true, animated: false)
     }
 
     private func rebuildStampPopup() {
