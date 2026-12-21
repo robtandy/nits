@@ -14,7 +14,7 @@ import Speech
 /// - Right drawer (+420pt when a mark is selected): annotated screenshot preview
 ///   + concise inline note editor (preset buttons, Record/Play/Delete Audio, text box,
 ///   Delete button, and `«` collapse button).
-final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSTextViewDelegate {
+final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSTextViewDelegate {
 
     private enum DefaultsKeys {
         static let outputDir = "outputDirectoryPath"
@@ -299,6 +299,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         )
         w.title = "Nits"
         w.isRestorable = false
+        w.delegate = self
         w.center()
         self.window = w
 
@@ -1268,6 +1269,12 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if needsPrivacy {
             showMainWindow(activate: true)
         }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        session.stopDrawing()
+        NSApp.terminate(nil)
     }
 
     // MARK: - Actions
