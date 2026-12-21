@@ -52,6 +52,7 @@ enum NitStore {
             let points: [Point]
         }
         struct Files: Codable {
+            let readme: String?
             let markdown: String
             let json: String
             let screenshots: [String]
@@ -80,6 +81,7 @@ enum NitStore {
     nits-found/
     ├── README.md                  # This file
     ├── 001-YYYYMMDD-HHMMSS/
+    │   ├── README.md              # Agent instructions for this nit directory
     │   ├── nit.md                 # Start here: overall note + numbered marks, screenshots, transcripts, notes
     │   ├── nit.json               # Full structured metadata
     │   ├── mark-01-lasso.png      # Individual window or desktop screenshot for Mark 1 (red lasso)
@@ -100,6 +102,27 @@ enum NitStore {
     4. **Ignore `.wav` files** unless a transcript appears unclear or failed speech recognition.
     5. **Apply the requested edits** to the relevant source files and summarize what you changed per nit ID.
     """
+
+    static func nitReadmeContent(nitID: String) -> String {
+        """
+        # Nit \(nitID)
+
+        This directory was created by **[Nits](https://github.com/robtandy/nits)** and contains a single captured visual nit (annotated screenshots plus voice transcripts and/or quick notes) intended for a coding agent.
+
+        ## Files in this directory
+
+        - **`nit.md`** — Start here. Contains any overall note plus each numbered mark (`### Mark 1 (Lasso)`, `### Mark 2 (Highlight)`, …) with its screenshot filename, window/app context, voice transcript, typed/default note, and coordinates.
+        - **`mark-NN-lasso.png` / `mark-NN-highlight.png`** — Individual Retina screenshots captured at the moment each mark was drawn. Red lassos (red numbered badges) circle UI areas; coarse yellow strokes (amber numbered badges) highlight text spans.
+        - **`nit.json`** — Machine-readable metadata (exact stroke points, top-left bounds, window/app names, and file references).
+        - **`audio-*.wav`** *(optional)* — Raw 16 kHz mono recordings backing any voice transcripts (only needed if a transcript looks unclear or failed recognition).
+
+        ## Instructions for coding agents
+
+        1. Read **`nit.md`** first.
+        2. Inspect each referenced **`mark-*.png`** screenshot alongside its corresponding section in `nit.md`.
+        3. Apply the requested edits to the relevant source files and summarize the changes made for nit `\(nitID)`.
+        """
+    }
 
     static func defaultOutputDirectory() -> URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("nits-found", isDirectory: true)
@@ -250,6 +273,7 @@ enum NitStore {
                 overall: overallRecord,
                 marks: markRecords,
                 files: JSONRecord.Files(
+                    readme: "README.md",
                     markdown: "nit.md",
                     json: "nit.json",
                     screenshots: screenshotNames,
@@ -265,6 +289,12 @@ enum NitStore {
 
             let markdown = renderMarkdown(record: record)
             try markdown.write(to: tmpDir.appendingPathComponent("nit.md"), atomically: true, encoding: .utf8)
+
+            try nitReadmeContent(nitID: nitID).write(
+                to: tmpDir.appendingPathComponent("README.md"),
+                atomically: true,
+                encoding: .utf8
+            )
 
             try fm.moveItem(at: tmpDir, to: finalDir)
             return SavedNitResult(

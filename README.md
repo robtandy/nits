@@ -43,6 +43,7 @@ Default output folder is `~/nits-found` (changeable via **Choose…**). Each sav
 nits-found/
 ├── README.md                  # Agent guide explaining how to interpret this directory
 └── 001-20261203-113000/
+    ├── README.md              # Agent guide for this individual nit directory
     ├── nit.md                 # Overall note + numbered marks, screenshots, transcripts, notes, bounds
     ├── nit.json               # Full structured metadata
     ├── mark-01-lasso.png      # Individual window/desktop screenshot for Mark 1

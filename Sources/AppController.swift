@@ -1076,6 +1076,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         if panel.runModal() == .OK, let url = panel.url {
             outputDirectory = url
+            try? NitStore.ensureDirectoryReadme(in: outputDirectory)
             UserDefaults.standard.set(url.path, forKey: DefaultsKeys.outputDir)
             refreshFolderUI()
             reloadSavedNits()
@@ -1365,6 +1366,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
             let fm = FileManager.default
             assert(fm.fileExists(atPath: tmpDir.appendingPathComponent("README.md").path))
+            assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("README.md").path))
             assert(fm.fileExists(atPath: saved.markdownURL.path))
             assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("nit.json").path))
             assert(fm.fileExists(atPath: saved.directoryURL.appendingPathComponent("mark-01-lasso.png").path))
