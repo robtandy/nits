@@ -57,6 +57,7 @@ release: universal
 
 install: app
 	@-osascript -e 'tell application "Nits" to quit' 2>/dev/null || true
+	@-pkill -x Nits 2>/dev/null || true
 	@sleep 0.2
 	@if ditto $(APP) /Applications/$(APP_NAME).app 2>/dev/null; then \
 		echo "Installed: /Applications/$(APP_NAME).app"; \

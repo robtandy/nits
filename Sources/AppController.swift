@@ -309,6 +309,7 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         )
         w.title = "Nits"
         w.isRestorable = false
+        w.isReleasedWhenClosed = false
         w.delegate = self
         w.center()
         self.window = w
@@ -1231,10 +1232,10 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     private func handleNitSaved(_ result: NitStore.SavedNitResult) {
         clearError()
+        setSelectedMark(nil, animated: false)
+        reloadSavedNits()
         copyToClipboard(result.directoryURL.path)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            NSApp.terminate(nil)
-        }
+        window?.orderOut(nil)
     }
 
     private func handleSessionError(_ message: String) {
@@ -1245,10 +1246,12 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         }
     }
 
-    func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === window else { return }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window else { return true }
+        stopActiveRecordingIfNeeded()
         session.stopDrawing()
-        NSApp.terminate(nil)
+        sender.orderOut(nil)
+        return false
     }
 
     // MARK: - Actions

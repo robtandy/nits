@@ -19,7 +19,7 @@ let controller = AppController(overrideOutputDir: overrideOutputDir)
 let delegate = AppDelegate(controller: controller)
 
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.mainMenu = MainMenu.build(controller: controller)
 
 if selfTest {
@@ -54,13 +54,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            controller.showMainWindow()
-        }
+        controller.showMainWindow(activate: true)
         return true
     }
 }
