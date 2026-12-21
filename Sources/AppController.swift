@@ -2,7 +2,6 @@ import AppKit
 import AVFoundation
 import CoreGraphics
 import Foundation
-import ScreenCaptureKit
 import Speech
 
 /// Single unified native macOS window + menu bar item + dual global hotkeys.
@@ -153,6 +152,19 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         registerAllHotkeys()
         setupStatusBarItem()
         reloadSavedNits()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func applicationDidBecomeActive() {
+        if !privacyButton.isHidden && CGPreflightScreenCaptureAccess() {
+            clearError()
+        }
     }
 
     // MARK: - Global hotkeys
@@ -1221,20 +1233,14 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             }
         }
 
-        // 3. Screen Recording
+        // 3. Screen Recording — check silently without spawning macOS's sticky
+        // universalAccessAuthWarn dialog (which stays stuck open if you grant
+        // access directly in an already-open System Settings window).
         if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
-            Task { @MainActor [weak self] in
-                do {
-                    _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                    self?.clearError()
-                } catch {
-                    self?.showError(
-                        "Screen Recording permission is required. Enable Nits in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch.",
-                        showPrivacy: true
-                    )
-                }
-            }
+            showError(
+                "Screen Recording permission is required. Enable Nits in System Settings → Privacy & Security → Screen & System Audio Recording.",
+                showPrivacy: true
+            )
         }
     }
 
