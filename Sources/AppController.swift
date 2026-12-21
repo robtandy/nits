@@ -5,13 +5,13 @@ import Foundation
 /// Single unified native macOS window + menu bar item + dual global hotkeys.
 ///
 /// Layout:
-/// - Left main column (~380pt wide): Lasso/Highlight buttons, Capture (Window/Desktop)
+/// - Left main column (385pt wide): Lasso/Highlight buttons, Capture (Window/Desktop)
 ///   and Default preset dropdowns, Current Nit inventory & Save/Discard controls,
 ///   downward-extending Marks list, Copy Path buttons, and collapsible Settings/Saved Nits.
-/// - Right preview drawer (+420pt when a mark is clicked): live annotated screenshot
-///   preview, note summary, Edit Note / Delete buttons, and an idiomatic `«`
-///   (`chevron.backward.2`) button to collapse the drawer.
-final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+/// - Right drawer (+420pt when a mark or Overall Note is active): screenshot preview
+///   (for marks) + concise inline note editor (preset buttons, voice record/play, text box,
+///   Delete button, and an idiomatic `«` collapse button).
+final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSTextViewDelegate {
 
     private enum DefaultsKeys {
         static let outputDir = "outputDirectoryPath"
@@ -22,12 +22,20 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         static let autoCopy = "autoCopyPathOnSave"
     }
 
+    private enum DrawerTarget: Equatable {
+        case mark(String)
+        case overall
+    }
+
     private let mainColumnWidth: CGFloat = 385
-    private let previewDrawerWidth: CGFloat = 430
+    private let drawerWidth: CGFloat = 420
     private let markRowHeight: CGFloat = 38
 
     private let hotkeyCenter = HotkeyCenter()
     private let session = NitSession()
+    private let voiceRecorder = VoiceNoteRecorder()
+    private var recordingTimer: Timer?
+    private var recordingTargetAttachment: NoteAttachment?
 
     private var statusItem: NSStatusItem?
     private var statusMenuCopyLatestItem: NSMenuItem?
@@ -35,7 +43,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var statusMenuHighlightItem: NSMenuItem?
 
     private var window: NSWindow?
-    private var toastPanel: SavedToastPanel?
 
     // Preferences
     private var outputDirectory: URL
@@ -49,14 +56,14 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     // UI state
     private var capturingSlot: HotkeyCenter.Slot?
     private var captureMonitor: Any?
-    private var selectedMarkID: String?
-    private var isPreviewDrawerOpen = false
+    private var drawerTarget: DrawerTarget? = nil
     private var isSettingsExpanded = false
+    private var isProgrammaticallyUpdatingText = false
     private var savedNits: [SavedNitSummary] = []
 
     // Dynamic layout constraints
     private var marksScrollHeightConstraint: NSLayoutConstraint?
-    private var previewWidthConstraint: NSLayoutConstraint?
+    private var drawerWidthConstraint: NSLayoutConstraint?
 
     // Main column widgets
     private let lassoButton = NSButton(title: "Lasso", target: nil, action: nil)
@@ -90,15 +97,20 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let statusLabel = NSTextField(labelWithString: "")
     private let privacyButton = NSButton(title: "Open Privacy Settings", target: nil, action: nil)
 
-    // Right-side preview drawer widgets
-    private let previewDrawerContainer = NSView()
-    private let previewTitleLabel = NSTextField(labelWithString: "")
-    private let previewMetaLabel = NSTextField(labelWithString: "")
+    // Right-side integrated drawer widgets (screenshot + concise note editor)
+    private let drawerContainer = NSView()
+    private let drawerStack = NSStackView()
+    private let drawerMetaLabel = NSTextField(labelWithString: "")
     private let closeDrawerButton = NSButton(title: "", target: nil, action: nil)
+    private let imageFrame = NSView()
     private let previewImageView = NSImageView()
-    private let previewNoteLabel = NSTextField(wrappingLabelWithString: "")
-    private let editSelectedButton = NSButton(title: "Edit Note / Voice", target: nil, action: nil)
-    private let deleteSelectedButton = NSButton(title: "Delete Mark", target: nil, action: nil)
+    private let presetRowsContainer = NSStackView()
+    private let recordButton = NSButton(title: "● Record", target: nil, action: nil)
+    private let playButton = NSButton(title: "▶ Play", target: nil, action: nil)
+    private let deleteAudioButton = NSButton(title: "Delete Audio", target: nil, action: nil)
+    private let voiceFeedbackLabel = NSTextField(wrappingLabelWithString: "")
+    private let noteTextView = NSTextView()
+    private let deleteMarkButton = NSButton(title: "Delete", target: nil, action: nil)
 
     init(overrideOutputDir: URL? = nil) {
         let defaults = UserDefaults.standard
@@ -136,9 +148,11 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         super.init()
 
-        session.presets = presets
         session.onStateChanged = { [weak self] in
             self?.syncUIWithSession()
+        }
+        session.onMarkCaptured = { [weak self] mark, shouldOpenEditor in
+            self?.handleMarkCaptured(mark, shouldOpenEditor: shouldOpenEditor)
         }
         session.onSaved = { [weak self] result in
             self?.handleNitSaved(result)
@@ -162,9 +176,9 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let okHighlight = hotkeyCenter.register(slot: .highlight, keyCode: highlightHotkeyCode, carbonModifiers: highlightHotkeyModifiers)
         updateHotkeyUI()
         if !okLasso {
-            setStatus("Lasso hotkey \(lassoHotkeyDisplayName) is already in use — click it in Settings to rebind.", isError: true)
+            setStatus("Lasso hotkey \(lassoHotkeyDisplayName) is already in use — rebind in Settings.", isError: true)
         } else if !okHighlight {
-            setStatus("Highlight hotkey \(highlightHotkeyDisplayName) is already in use — click it in Settings to rebind.", isError: true)
+            setStatus("Highlight hotkey \(highlightHotkeyDisplayName) is already in use — rebind in Settings.", isError: true)
         }
     }
 
@@ -188,6 +202,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func handleHotkeyTrigger(_ slot: HotkeyCenter.Slot) {
+        stopActiveRecordingIfNeeded()
         let tool: AnnotationKind = (slot == .lasso) ? .lasso : .highlight
         showMainWindow(activate: false)
         session.triggerTool(tool)
@@ -300,15 +315,15 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         self.window = w
 
         let leftColumn = buildLeftColumn()
-        let rightDrawer = buildPreviewDrawer()
+        let rightDrawer = buildDrawer()
 
         let root = NSView()
         root.addSubview(leftColumn)
         root.addSubview(rightDrawer)
         w.contentView = root
 
-        let pwc = rightDrawer.widthAnchor.constraint(equalToConstant: 0)
-        previewWidthConstraint = pwc
+        let dwc = rightDrawer.widthAnchor.constraint(equalToConstant: 0)
+        drawerWidthConstraint = dwc
 
         NSLayoutConstraint.activate([
             leftColumn.leadingAnchor.constraint(equalTo: root.leadingAnchor),
@@ -320,10 +335,11 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             rightDrawer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             rightDrawer.topAnchor.constraint(equalTo: root.topAnchor),
             rightDrawer.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            pwc,
+            dwc,
         ])
 
         rebuildStampPopup()
+        rebuildPresetButtons()
         updateHotkeyUI()
         refreshFolderUI()
         reloadSavedNits()
@@ -582,7 +598,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         savedNitsCountLabel.textColor = .secondaryLabelColor
 
         let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("SavedNitCol"))
-        col.title = "Saved Nits (double-click to copy path)"
+        col.title = "Saved Nits"
         savedNitsTableView.addTableColumn(col)
         savedNitsTableView.headerView = nil
         savedNitsTableView.rowHeight = 28
@@ -614,49 +630,47 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         ])
     }
 
-    private func buildPreviewDrawer() -> NSView {
-        previewDrawerContainer.translatesAutoresizingMaskIntoConstraints = false
-        previewDrawerContainer.wantsLayer = true
-        previewDrawerContainer.layer?.masksToBounds = true
-        previewDrawerContainer.isHidden = true
+    /// Builds the concise right-side drawer:
+    /// - Compact top bar: context metadata + `«` collapse button
+    /// - Screenshot preview (hidden for Overall Note)
+    /// - Quick preset buttons (no header text)
+    /// - Voice buttons row (`● Record`, `▶ Play`, `Delete Audio`) + inline status/transcript only when active
+    /// - Clean text box (no header text)
+    /// - `Delete` button (for marks)
+    private func buildDrawer() -> NSView {
+        drawerContainer.translatesAutoresizingMaskIntoConstraints = false
+        drawerContainer.wantsLayer = true
+        drawerContainer.layer?.masksToBounds = true
+        drawerContainer.isHidden = true
 
         let vDivider = NSBox()
         vDivider.boxType = .separator
         vDivider.translatesAutoresizingMaskIntoConstraints = false
 
-        previewTitleLabel.font = .systemFont(ofSize: 13, weight: .bold)
-        previewTitleLabel.textColor = .labelColor
-        previewTitleLabel.lineBreakMode = .byTruncatingTail
-        previewTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let drawerContentWidth = drawerWidth - 28
 
-        previewMetaLabel.font = .systemFont(ofSize: 11)
-        previewMetaLabel.textColor = .secondaryLabelColor
-        previewMetaLabel.lineBreakMode = .byTruncatingTail
-        previewMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let titleStack = NSStackView(views: [previewTitleLabel, previewMetaLabel])
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 1
-        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        drawerMetaLabel.font = .systemFont(ofSize: 11)
+        drawerMetaLabel.textColor = .secondaryLabelColor
+        drawerMetaLabel.lineBreakMode = .byTruncatingTail
+        drawerMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         closeDrawerButton.bezelStyle = .accessoryBarAction
         closeDrawerButton.isBordered = false
-        closeDrawerButton.image = NSImage(systemSymbolName: "chevron.backward.2", accessibilityDescription: "Close preview")
-            ?? NSImage(systemSymbolName: "chevron.left.2", accessibilityDescription: "Close preview")
+        closeDrawerButton.image = NSImage(systemSymbolName: "chevron.backward.2", accessibilityDescription: "Close drawer")
+            ?? NSImage(systemSymbolName: "chevron.left.2", accessibilityDescription: "Close drawer")
         closeDrawerButton.title = closeDrawerButton.image == nil ? "«" : ""
-        closeDrawerButton.toolTip = "Close preview drawer"
+        closeDrawerButton.toolTip = "Close drawer"
         closeDrawerButton.target = self
-        closeDrawerButton.action = #selector(closePreviewDrawerAction)
+        closeDrawerButton.action = #selector(closeDrawerAction)
 
         let headSpacer = NSView()
         headSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let headerRow = NSStackView(views: [titleStack, headSpacer, closeDrawerButton])
+        let headerRow = NSStackView(views: [drawerMetaLabel, headSpacer, closeDrawerButton])
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 8
 
-        let imageFrame = NSView()
+        // Screenshot preview box
         imageFrame.wantsLayer = true
         imageFrame.layer?.cornerRadius = 8
         imageFrame.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
@@ -679,62 +693,142 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             previewImageView.bottomAnchor.constraint(equalTo: imageFrame.bottomAnchor, constant: -6),
         ])
 
-        let drawerContentWidth = previewDrawerWidth - 28
+        // Quick preset buttons (concise — no header label)
+        presetRowsContainer.orientation = .vertical
+        presetRowsContainer.alignment = .leading
+        presetRowsContainer.spacing = 5
 
-        previewNoteLabel.font = .systemFont(ofSize: 12)
-        previewNoteLabel.textColor = .labelColor
-        previewNoteLabel.maximumNumberOfLines = 3
-        previewNoteLabel.lineBreakMode = .byWordWrapping
-        previewNoteLabel.preferredMaxLayoutWidth = drawerContentWidth
-        previewNoteLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Voice buttons row (concise — no header label)
+        recordButton.bezelStyle = .rounded
+        recordButton.controlSize = .small
+        recordButton.target = self
+        recordButton.action = #selector(toggleRecordAction)
 
-        editSelectedButton.bezelStyle = .rounded
-        editSelectedButton.controlSize = .small
-        editSelectedButton.target = self
-        editSelectedButton.action = #selector(editSelectedMarkAction)
+        playButton.bezelStyle = .rounded
+        playButton.controlSize = .small
+        playButton.target = self
+        playButton.action = #selector(togglePlayAction)
 
-        deleteSelectedButton.bezelStyle = .rounded
-        deleteSelectedButton.controlSize = .small
-        deleteSelectedButton.contentTintColor = .systemRed
-        deleteSelectedButton.target = self
-        deleteSelectedButton.action = #selector(deleteSelectedMarkAction)
+        deleteAudioButton.bezelStyle = .rounded
+        deleteAudioButton.controlSize = .small
+        deleteAudioButton.target = self
+        deleteAudioButton.action = #selector(deleteAudioAction)
 
-        let footSpacer = NSView()
-        footSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let footerRow = NSStackView(views: [editSelectedButton, footSpacer, deleteSelectedButton])
-        footerRow.orientation = .horizontal
-        footerRow.alignment = .centerY
-        footerRow.spacing = 8
+        deleteMarkButton.bezelStyle = .rounded
+        deleteMarkButton.controlSize = .small
+        deleteMarkButton.contentTintColor = .systemRed
+        deleteMarkButton.target = self
+        deleteMarkButton.action = #selector(deleteSelectedMarkAction)
 
-        let stack = NSStackView(views: [headerRow, imageFrame, previewNoteLabel, footerRow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        let voiceSpacer = NSView()
+        voiceSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let voiceRow = NSStackView(views: [recordButton, playButton, deleteAudioButton, voiceSpacer, deleteMarkButton])
+        voiceRow.orientation = .horizontal
+        voiceRow.alignment = .centerY
+        voiceRow.spacing = 6
 
-        previewDrawerContainer.addSubview(vDivider)
-        previewDrawerContainer.addSubview(stack)
+        voiceFeedbackLabel.font = .systemFont(ofSize: 11)
+        voiceFeedbackLabel.textColor = .secondaryLabelColor
+        voiceFeedbackLabel.maximumNumberOfLines = 3
+        voiceFeedbackLabel.lineBreakMode = .byWordWrapping
+        voiceFeedbackLabel.preferredMaxLayoutWidth = drawerContentWidth
+        voiceFeedbackLabel.isHidden = true
+
+        // Clean text box (no header label)
+        let noteScroll = NSScrollView()
+        noteScroll.hasVerticalScroller = true
+        noteScroll.borderType = .bezelBorder
+        noteScroll.drawsBackground = true
+        noteScroll.backgroundColor = .textBackgroundColor
+        noteScroll.translatesAutoresizingMaskIntoConstraints = false
+
+        noteTextView.isRichText = false
+        noteTextView.font = .systemFont(ofSize: 12)
+        noteTextView.textColor = .textColor
+        noteTextView.insertionPointColor = .controlAccentColor
+        noteTextView.backgroundColor = .textBackgroundColor
+        noteTextView.isVerticallyResizable = true
+        noteTextView.isHorizontallyResizable = false
+        noteTextView.autoresizingMask = [.width]
+        noteTextView.textContainerInset = NSSize(width: 6, height: 5)
+        noteTextView.delegate = self
+        noteScroll.documentView = noteTextView
+
+        drawerStack.orientation = .vertical
+        drawerStack.alignment = .leading
+        drawerStack.spacing = 8
+        drawerStack.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 14, right: 14)
+        drawerStack.translatesAutoresizingMaskIntoConstraints = false
+        for v in [headerRow, imageFrame, presetRowsContainer, voiceRow, voiceFeedbackLabel, noteScroll] as [NSView] {
+            drawerStack.addArrangedSubview(v)
+        }
+
+        drawerContainer.addSubview(vDivider)
+        drawerContainer.addSubview(drawerStack)
 
         NSLayoutConstraint.activate([
-            vDivider.leadingAnchor.constraint(equalTo: previewDrawerContainer.leadingAnchor),
-            vDivider.topAnchor.constraint(equalTo: previewDrawerContainer.topAnchor),
-            vDivider.bottomAnchor.constraint(equalTo: previewDrawerContainer.bottomAnchor),
+            vDivider.leadingAnchor.constraint(equalTo: drawerContainer.leadingAnchor),
+            vDivider.topAnchor.constraint(equalTo: drawerContainer.topAnchor),
+            vDivider.bottomAnchor.constraint(equalTo: drawerContainer.bottomAnchor),
             vDivider.widthAnchor.constraint(equalToConstant: 1),
 
-            stack.leadingAnchor.constraint(equalTo: vDivider.trailingAnchor),
-            stack.widthAnchor.constraint(equalToConstant: previewDrawerWidth - 1),
-            stack.topAnchor.constraint(equalTo: previewDrawerContainer.topAnchor),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: previewDrawerContainer.bottomAnchor),
+            drawerStack.leadingAnchor.constraint(equalTo: vDivider.trailingAnchor),
+            drawerStack.widthAnchor.constraint(equalToConstant: drawerWidth - 1),
+            drawerStack.topAnchor.constraint(equalTo: drawerContainer.topAnchor),
+            drawerStack.bottomAnchor.constraint(lessThanOrEqualTo: drawerContainer.bottomAnchor),
 
             headerRow.widthAnchor.constraint(equalToConstant: drawerContentWidth),
             imageFrame.widthAnchor.constraint(equalToConstant: drawerContentWidth),
-            imageFrame.heightAnchor.constraint(equalToConstant: 230),
-            previewNoteLabel.widthAnchor.constraint(equalToConstant: drawerContentWidth),
-            footerRow.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            imageFrame.heightAnchor.constraint(equalToConstant: 205),
+            voiceRow.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            voiceFeedbackLabel.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            noteScroll.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            noteScroll.heightAnchor.constraint(equalToConstant: 68),
         ])
 
-        return previewDrawerContainer
+        return drawerContainer
+    }
+
+    private func rebuildPresetButtons() {
+        for sub in presetRowsContainer.arrangedSubviews {
+            presetRowsContainer.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+
+        let maxRowWidth = drawerWidth - 28
+        var currentRow: [NSButton] = []
+        var currentWidth: CGFloat = 0
+
+        for (index, message) in presets.enumerated() {
+            let btn = NSButton(title: message, target: self, action: #selector(presetButtonClicked(_:)))
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            btn.font = .systemFont(ofSize: 11, weight: .medium)
+            btn.tag = index
+            if message.lowercased().contains("delete") {
+                btn.contentTintColor = .systemRed
+            }
+            btn.sizeToFit()
+            let w = btn.frame.width + 6
+
+            if !currentRow.isEmpty && currentWidth + w > maxRowWidth {
+                let row = NSStackView(views: currentRow)
+                row.orientation = .horizontal
+                row.spacing = 6
+                presetRowsContainer.addArrangedSubview(row)
+                currentRow = []
+                currentWidth = 0
+            }
+            currentRow.append(btn)
+            currentWidth += w
+        }
+
+        if !currentRow.isEmpty {
+            let row = NSStackView(views: currentRow)
+            row.orientation = .horizontal
+            row.spacing = 6
+            presetRowsContainer.addArrangedSubview(row)
+        }
     }
 
     private func makeSeparator() -> NSBox {
@@ -742,6 +836,19 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         box.boxType = .separator
         box.translatesAutoresizingMaskIntoConstraints = false
         return box
+    }
+
+    // MARK: - Active Drawer Attachment Helper
+
+    private func activeDrawerAttachment() -> NoteAttachment? {
+        switch drawerTarget {
+        case .none:
+            return nil
+        case .overall:
+            return session.overallNote
+        case .mark(let id):
+            return session.marks.first(where: { $0.id == id })?.note
+        }
     }
 
     // MARK: - Sync UI & Dynamic Window Sizing
@@ -752,7 +859,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let highlightCount = marks.filter { $0.kind == .highlight }.count
 
         if marks.isEmpty {
-            inventoryLabel.stringValue = "Current Nit (no marks yet)"
+            inventoryLabel.stringValue = "Current Nit"
         } else {
             let lWord = lassoCount == 1 ? "Lasso" : "Lassos"
             let hWord = highlightCount == 1 ? "Highlight" : "Highlights"
@@ -788,7 +895,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             saveNitButton.title = "Save Nit"
         }
 
-        // Keep window floating above other apps while a nit is in progress so it stays visible until Save Nit
+        // Keep window floating above other apps while a nit is active until Save Nit / Discard
         if let w = window {
             if hasContent || session.drawingTool != nil {
                 w.level = .floating
@@ -799,50 +906,134 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             }
         }
 
-        // Update downward-extending Marks list
+        // Downward-extending Marks list
         marksScrollView.isHidden = marks.isEmpty
         let visibleRows = min(marks.count, 6)
         let targetListHeight: CGFloat = marks.isEmpty ? 0 : (CGFloat(visibleRows) * markRowHeight + 4)
         marksScrollHeightConstraint?.constant = targetListHeight
         marksTableView.reloadData()
 
-        // Maintain preview drawer selection
-        if let selID = selectedMarkID, let idx = marks.firstIndex(where: { $0.id == selID }) {
-            marksTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
-            refreshPreviewDrawerContent()
-        } else {
-            selectedMarkID = nil
-            if isPreviewDrawerOpen {
-                setPreviewDrawerOpen(false, animated: true)
+        // Validate drawer target still exists
+        if case .mark(let id) = drawerTarget {
+            if let idx = marks.firstIndex(where: { $0.id == id }) {
+                marksTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+                refreshDrawerContent()
+            } else {
+                setDrawerTarget(nil, animated: true)
+                return
             }
+        } else if case .overall = drawerTarget {
+            marksTableView.deselectAll(nil)
+            refreshDrawerContent()
         }
 
         resizeWindowToFit(animated: true)
     }
 
-    private func setPreviewDrawerOpen(_ open: Bool, animated: Bool) {
-        isPreviewDrawerOpen = open
-        previewDrawerContainer.isHidden = !open
-        previewWidthConstraint?.constant = open ? previewDrawerWidth : 0
+    private func setDrawerTarget(_ target: DrawerTarget?, animated: Bool, focusText: Bool = false) {
+        if drawerTarget != target {
+            stopActiveRecordingIfNeeded()
+            voiceRecorder.stopPlayback()
+        }
+        drawerTarget = target
+        let open = (target != nil)
+        drawerContainer.isHidden = !open
+        drawerWidthConstraint?.constant = open ? drawerWidth : 0
         if open {
-            refreshPreviewDrawerContent()
+            refreshDrawerContent()
         }
         resizeWindowToFit(animated: animated)
+
+        if open && focusText, let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            w.makeFirstResponder(noteTextView)
+        }
     }
 
-    /// Resizes the window cleanly while pinning the TOP-LEFT corner so controls never jump
-    /// when the marks list extends downward or the preview drawer slides out to the right.
+    private func refreshDrawerContent() {
+        guard let target = drawerTarget else { return }
+
+        switch target {
+        case .mark(let id):
+            guard let idx = session.marks.firstIndex(where: { $0.id == id }) else { return }
+            let mark = session.marks[idx]
+            let number = idx + 1
+            drawerMetaLabel.stringValue = "#\(number) \(mark.kind.displayName) · \(mark.contextSummary)"
+            imageFrame.isHidden = false
+            deleteMarkButton.isHidden = false
+
+            if let cg = try? ScreenCapture.renderAnnotatedImage(for: mark, number: number) {
+                previewImageView.image = NSImage(cgImage: cg, size: mark.captureSizePoints)
+            } else {
+                previewImageView.image = NSImage(cgImage: mark.rawImage, size: mark.captureSizePoints)
+            }
+
+            syncNoteWidgets(for: mark.note)
+
+        case .overall:
+            drawerMetaLabel.stringValue = "Overall Note"
+            imageFrame.isHidden = true
+            previewImageView.image = nil
+            deleteMarkButton.isHidden = true
+            syncNoteWidgets(for: session.overallNote)
+        }
+    }
+
+    private func syncNoteWidgets(for attachment: NoteAttachment) {
+        if noteTextView.string != attachment.textNote {
+            isProgrammaticallyUpdatingText = true
+            noteTextView.string = attachment.textNote
+            isProgrammaticallyUpdatingText = false
+        }
+
+        let isRecForThis = voiceRecorder.isRecording && (recordingTargetAttachment === attachment)
+        if isRecForThis {
+            let sec = Int(voiceRecorder.elapsedRecordingTime)
+            recordButton.title = String(format: "■ Stop (%d:%02d)", sec / 60, sec % 60)
+            recordButton.contentTintColor = .systemRed
+            playButton.isHidden = true
+            deleteAudioButton.isHidden = true
+            voiceFeedbackLabel.isHidden = true
+        } else {
+            let hasAudio = attachment.audioURL != nil
+            recordButton.title = hasAudio ? "● Re-record" : "● Record"
+            recordButton.contentTintColor = nil
+            playButton.isHidden = !hasAudio
+            playButton.title = voiceRecorder.isPlaying ? "■ Stop" : "▶ Play"
+            deleteAudioButton.isHidden = !hasAudio
+
+            let cleanTranscript = attachment.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if attachment.isTranscribing {
+                voiceFeedbackLabel.stringValue = "Transcribing…"
+                voiceFeedbackLabel.textColor = .secondaryLabelColor
+                voiceFeedbackLabel.isHidden = false
+            } else if let err = attachment.transcriptError, !err.isEmpty {
+                voiceFeedbackLabel.stringValue = err
+                voiceFeedbackLabel.textColor = .systemOrange
+                voiceFeedbackLabel.isHidden = false
+            } else if !cleanTranscript.isEmpty {
+                voiceFeedbackLabel.stringValue = "“\(cleanTranscript)”"
+                voiceFeedbackLabel.textColor = .labelColor
+                voiceFeedbackLabel.isHidden = false
+            } else {
+                voiceFeedbackLabel.stringValue = ""
+                voiceFeedbackLabel.isHidden = true
+            }
+        }
+    }
+
+    /// Resizes the window cleanly while pinning the TOP-LEFT corner so controls never jump.
     private func resizeWindowToFit(animated: Bool) {
         guard let w = window, let contentView = w.contentView else { return }
         contentView.layoutSubtreeIfNeeded()
 
-        let targetWidth = mainColumnWidth + (isPreviewDrawerOpen ? previewDrawerWidth : 0)
+        let isOpen = (drawerTarget != nil)
+        let targetWidth = mainColumnWidth + (isOpen ? drawerWidth : 0)
 
-        // Compute ideal content height from the left column (plus comfortable fixed minimum if preview drawer is open)
-        let leftView = contentView.subviews.first
-        let leftFitting = leftView?.fittingSize.height ?? 260
-        let minHeightForPreview: CGFloat = isPreviewDrawerOpen ? 365 : 0
-        let targetContentHeight = max(leftFitting, minHeightForPreview)
+        let leftFitting = contentView.subviews.first?.fittingSize.height ?? 250
+        let drawerFitting = isOpen ? drawerStack.fittingSize.height : 0
+        let targetContentHeight = max(leftFitting, drawerFitting)
 
         w.contentMinSize = NSSize(width: targetWidth, height: targetContentHeight)
         w.contentMaxSize = NSSize(width: targetWidth, height: targetContentHeight)
@@ -869,34 +1060,131 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
-    private func refreshPreviewDrawerContent() {
-        guard let selID = selectedMarkID,
-              let idx = session.marks.firstIndex(where: { $0.id == selID }) else {
-            previewImageView.image = nil
+    // MARK: - Voice Recording Inside Drawer
+
+    @objc private func toggleRecordAction() {
+        guard let attachment = activeDrawerAttachment() else { return }
+        if voiceRecorder.isRecording {
+            stopActiveRecordingIfNeeded()
             return
         }
-        let mark = session.marks[idx]
-        let number = idx + 1
 
-        previewTitleLabel.stringValue = "#\(number) \(mark.kind.displayName)"
-        previewMetaLabel.stringValue = mark.contextSummary
+        recordingTargetAttachment = attachment
+        voiceRecorder.startRecording { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                self.recordingTimer?.invalidate()
+                self.recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                    guard let self, let att = self.recordingTargetAttachment else { return }
+                    if self.activeDrawerAttachment() === att {
+                        self.syncNoteWidgets(for: att)
+                    }
+                }
+                self.syncNoteWidgets(for: attachment)
+            case .failure(let error):
+                self.recordingTargetAttachment = nil
+                attachment.transcriptError = error.localizedDescription
+                self.syncNoteWidgets(for: attachment)
+                self.resizeWindowToFit(animated: true)
+            }
+        }
+    }
 
-        if let cg = try? ScreenCapture.renderAnnotatedImage(for: mark, number: number) {
-            previewImageView.image = NSImage(cgImage: cg, size: mark.captureSizePoints)
-        } else {
-            previewImageView.image = NSImage(cgImage: mark.rawImage, size: mark.captureSizePoints)
+    private func stopActiveRecordingIfNeeded() {
+        recordingTimer?.invalidate()
+        recordingTimer = nil
+        guard voiceRecorder.isRecording, let targetAtt = recordingTargetAttachment else {
+            recordingTargetAttachment = nil
+            return
+        }
+        recordingTargetAttachment = nil
+
+        guard let (url, duration) = voiceRecorder.stopRecording(discard: false) else {
+            if activeDrawerAttachment() === targetAtt {
+                syncNoteWidgets(for: targetAtt)
+            }
+            return
         }
 
-        if mark.note.isTranscribing {
-            previewNoteLabel.stringValue = "Transcribing voice note…"
-            previewNoteLabel.textColor = .systemOrange
-        } else if let label = mark.note.shortLabel {
-            previewNoteLabel.stringValue = label
-            previewNoteLabel.textColor = .labelColor
-        } else {
-            previewNoteLabel.stringValue = "No note attached. Click Edit Note / Voice to add one."
-            previewNoteLabel.textColor = .secondaryLabelColor
+        targetAtt.clearAudio()
+        targetAtt.audioURL = url
+        targetAtt.audioDuration = duration
+        targetAtt.isTranscribing = true
+        targetAtt.transcriptError = nil
+        syncUIWithSession()
+
+        VoiceNoteRecorder.transcribe(url: url) { [weak self] text, error in
+            guard let self else { return }
+            guard targetAtt.audioURL == url else { return }
+            targetAtt.isTranscribing = false
+            targetAtt.transcript = text
+            targetAtt.transcriptError = error
+            self.syncUIWithSession()
         }
+    }
+
+    @objc private func togglePlayAction() {
+        guard let attachment = activeDrawerAttachment(), let url = attachment.audioURL else { return }
+        let playing = voiceRecorder.togglePlayback(url: url) { [weak self] in
+            if let att = self?.activeDrawerAttachment() {
+                self?.syncNoteWidgets(for: att)
+            }
+        }
+        playButton.title = playing ? "■ Stop" : "▶ Play"
+    }
+
+    @objc private func deleteAudioAction() {
+        guard let attachment = activeDrawerAttachment() else { return }
+        voiceRecorder.stopPlayback()
+        attachment.clearAudio()
+        syncUIWithSession()
+    }
+
+    // MARK: - Presets & Text Editing
+
+    @objc private func presetButtonClicked(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0, idx < presets.count, let attachment = activeDrawerAttachment() else { return }
+        attachment.textNote = presets[idx]
+        syncUIWithSession()
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard !isProgrammaticallyUpdatingText,
+              (notification.object as? NSTextView) === noteTextView,
+              let attachment = activeDrawerAttachment() else { return }
+        attachment.textNote = noteTextView.string
+        marksTableView.reloadData()
+        if case .mark(let id) = drawerTarget,
+           let idx = session.marks.firstIndex(where: { $0.id == id }) {
+            marksTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
+        overallButton.title = session.overallNote.hasAnyContent ? "Overall Note ✓" : "Overall Note"
+        let hasContent = session.hasAnyContent
+        discardButton.isEnabled = hasContent && !session.isBusy
+        saveNitButton.isEnabled = hasContent && !session.isBusy
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === presetsField else { return }
+        let parsed = PresetMessages.parseCSV(presetsField.stringValue)
+        if !parsed.isEmpty {
+            presets = parsed
+            PresetMessages.save(parsed)
+            rebuildStampPopup()
+            rebuildPresetButtons()
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === presetsField else { return }
+        let parsed = PresetMessages.parseCSV(presetsField.stringValue)
+        presets = parsed.isEmpty ? PresetMessages.builtInDefaults : parsed
+        PresetMessages.save(presets)
+        presetsField.stringValue = presets.joined(separator: ", ")
+        rebuildStampPopup()
+        rebuildPresetButtons()
     }
 
     private func rebuildStampPopup() {
@@ -940,50 +1228,37 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     // MARK: - Session Callbacks
 
+    private func handleMarkCaptured(_ mark: CapturedMark, shouldOpenEditor: Bool) {
+        if shouldOpenEditor {
+            if let idx = session.marks.firstIndex(where: { $0.id == mark.id }) {
+                marksTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            }
+            setDrawerTarget(.mark(mark.id), animated: true, focusText: true)
+        } else if drawerTarget != nil {
+            if let idx = session.marks.firstIndex(where: { $0.id == mark.id }) {
+                marksTableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            }
+            setDrawerTarget(.mark(mark.id), animated: true, focusText: false)
+        }
+    }
+
     private func handleNitSaved(_ result: NitStore.SavedNitResult) {
-        selectedMarkID = nil
-        setPreviewDrawerOpen(false, animated: true)
+        setDrawerTarget(nil, animated: true)
         reloadSavedNits()
         if autoCopyOnSave {
             copyToClipboard(outputDirectory.path)
             setStatus("Saved nit \(result.id) — folder path copied.")
-            showToast("Saved nit \(result.id) · Copied \(outputDirectory.lastPathComponent)/ path")
         } else {
-            setStatus("Saved nit \(result.id) to \(outputDirectory.path)")
-            showToast("Saved nit \(result.id)")
+            setStatus("Saved nit \(result.id)")
         }
     }
 
     private func handleSessionError(_ message: String) {
         let needsPrivacy = message.lowercased().contains("permission")
         setStatus(message, isError: true, showPrivacy: needsPrivacy)
-        showToast(message, isError: true)
         if needsPrivacy {
             showMainWindow(activate: true)
         }
-    }
-
-    // MARK: - Presets Editing
-
-    func controlTextDidChange(_ obj: Notification) {
-        guard (obj.object as? NSTextField) === presetsField else { return }
-        let parsed = PresetMessages.parseCSV(presetsField.stringValue)
-        if !parsed.isEmpty {
-            presets = parsed
-            session.presets = parsed
-            PresetMessages.save(parsed)
-            rebuildStampPopup()
-        }
-    }
-
-    func controlTextDidEndEditing(_ obj: Notification) {
-        guard (obj.object as? NSTextField) === presetsField else { return }
-        let parsed = PresetMessages.parseCSV(presetsField.stringValue)
-        presets = parsed.isEmpty ? PresetMessages.builtInDefaults : parsed
-        session.presets = presets
-        PresetMessages.save(presets)
-        presetsField.stringValue = presets.joined(separator: ", ")
-        rebuildStampPopup()
     }
 
     // MARK: - Actions
@@ -993,11 +1268,13 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     @objc func triggerLassoAction() {
+        stopActiveRecordingIfNeeded()
         showMainWindow(activate: false)
         session.triggerTool(.lasso)
     }
 
     @objc func triggerHighlightAction() {
+        stopActiveRecordingIfNeeded()
         showMainWindow(activate: false)
         session.triggerTool(.highlight)
     }
@@ -1016,44 +1293,45 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     @objc private func overallNoteAction() {
-        let anchor = window.map { NSPoint(x: $0.frame.maxX + 12, y: $0.frame.midY) }
-        session.openOverallNoteEditor(near: anchor, on: window?.screen)
+        if drawerTarget == .overall {
+            setDrawerTarget(nil, animated: true)
+        } else {
+            marksTableView.deselectAll(nil)
+            setDrawerTarget(.overall, animated: true, focusText: true)
+        }
     }
 
     @objc private func discardNitAction() {
-        selectedMarkID = nil
-        setPreviewDrawerOpen(false, animated: true)
+        stopActiveRecordingIfNeeded()
+        voiceRecorder.stopPlayback()
+        setDrawerTarget(nil, animated: true)
         session.discardCurrentNit()
     }
 
     @objc private func saveNitAction() {
+        stopActiveRecordingIfNeeded()
+        voiceRecorder.stopPlayback()
         session.saveNit(to: outputDirectory)
     }
 
-    @objc private func closePreviewDrawerAction() {
-        selectedMarkID = nil
+    @objc private func closeDrawerAction() {
         marksTableView.deselectAll(nil)
-        setPreviewDrawerOpen(false, animated: true)
-    }
-
-    @objc private func editSelectedMarkAction() {
-        guard let selID = selectedMarkID else { return }
-        let anchor = window.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) }
-        session.openNoteEditorForMark(id: selID, anchor: anchor, screen: window?.screen)
+        setDrawerTarget(nil, animated: true)
     }
 
     @objc private func deleteSelectedMarkAction() {
-        guard let selID = selectedMarkID else { return }
+        guard case .mark(let selID) = drawerTarget else { return }
+        stopActiveRecordingIfNeeded()
+        voiceRecorder.stopPlayback()
         let oldIndex = session.marks.firstIndex(where: { $0.id == selID })
         session.deleteMark(id: selID)
         if session.marks.isEmpty {
-            selectedMarkID = nil
-            setPreviewDrawerOpen(false, animated: true)
+            setDrawerTarget(nil, animated: true)
         } else if let oldIndex {
             let nextIdx = min(oldIndex, session.marks.count - 1)
-            selectedMarkID = session.marks[nextIdx].id
+            let nextID = session.marks[nextIdx].id
             marksTableView.selectRowIndexes(IndexSet(integer: nextIdx), byExtendingSelection: false)
-            refreshPreviewDrawerContent()
+            setDrawerTarget(.mark(nextID), animated: true)
         }
     }
 
@@ -1092,8 +1370,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     @objc func copyFolderPathAction() {
         try? NitStore.ensureDirectoryReadme(in: outputDirectory)
         copyToClipboard(outputDirectory.path)
-        setStatus("Copied folder path: \(outputDirectory.path)")
-        showToast("Copied \(outputDirectory.path)")
+        setStatus("Copied: \(outputDirectory.path)")
     }
 
     @objc func copyLatestNitAction() {
@@ -1103,8 +1380,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             return
         }
         copyToClipboard(latest.directoryURL.path)
-        setStatus("Copied latest nit path: \(latest.directoryURL.path)")
-        showToast("Copied nit \(latest.id) path")
+        setStatus("Copied: \(latest.directoryURL.path)")
     }
 
     @objc private func autoCopyToggled() {
@@ -1117,8 +1393,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard row >= 0, row < savedNits.count else { return }
         let nit = savedNits[row]
         copyToClipboard(nit.directoryURL.path)
-        setStatus("Copied nit path: \(nit.directoryURL.path)")
-        showToast("Copied nit \(nit.id) path")
+        setStatus("Copied: \(nit.directoryURL.path)")
     }
 
     @objc private func openPrivacySettingsAction() {
@@ -1148,7 +1423,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         hotkeyCenter.unregisterAll()
         updateHotkeyUI()
         let label = (slot == .lasso) ? "Lasso" : "Highlight"
-        setStatus("Press a new \(label) hotkey (e.g. ⌘⇧-, ⌘⇧H, or F13). Press Esc to cancel.")
+        setStatus("Press a new \(label) hotkey (e.g. ⌃⌘1, ⌃⌘2, or F13). Esc cancels.")
 
         captureMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let activeSlot = self.capturingSlot else { return event }
@@ -1204,19 +1479,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         updateHotkeyUI()
     }
 
-    // MARK: - Clipboard & Toast
-
     private func copyToClipboard(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-    }
-
-    private func showToast(_ text: String, isError: Bool = false) {
-        toastPanel?.dismiss()
-        let panel = SavedToastPanel(message: text, isError: isError)
-        toastPanel = panel
-        panel.showBriefly()
     }
 
     // MARK: - NSTableViewDataSource & Delegate (Current Marks + Saved Nits)
@@ -1286,18 +1552,12 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard let tv = notification.object as? NSTableView, tv === marksTableView else { return }
         let row = marksTableView.selectedRow
         guard row >= 0, row < session.marks.count else {
-            selectedMarkID = nil
-            if isPreviewDrawerOpen {
-                setPreviewDrawerOpen(false, animated: true)
+            if case .mark = drawerTarget {
+                setDrawerTarget(nil, animated: true)
             }
             return
         }
-        selectedMarkID = session.marks[row].id
-        if isPreviewDrawerOpen {
-            refreshPreviewDrawerContent()
-        } else {
-            setPreviewDrawerOpen(true, animated: true)
-        }
+        setDrawerTarget(.mark(session.marks[row].id), animated: true, focusText: false)
     }
 
     // MARK: - Automated self-test (`--selftest`)
@@ -1384,7 +1644,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             let listed = NitStore.listNits(in: tmpDir)
             assert(listed.count == 1 && listed[0].id == saved.id && listed[0].lassoCount == 1 && listed[0].highlightCount == 1)
 
-            print("SELFTEST-OK (\(saved.id), 1 lasso + 1 highlight, unified window build)")
+            print("SELFTEST-OK (\(saved.id), 1 lasso + 1 highlight, integrated drawer)")
             exit(0)
         } catch {
             FileHandle.standardError.write("SELFTEST-FAIL: \(error)\n".data(using: .utf8)!)
@@ -1437,71 +1697,4 @@ private final class MarkRowCellView: NSTableCellView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
-}
-
-// MARK: - Brief Floating Toast
-
-private final class SavedToastPanel: NSPanel {
-    private var dismissWork: DispatchWorkItem?
-
-    init(message: String, isError: Bool) {
-        let size = NSSize(width: 440, height: 40)
-        let screen = NSScreen.main ?? NSScreen.screens[0]
-        let visible = screen.visibleFrame
-        let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 28)
-        super.init(
-            contentRect: NSRect(origin: origin, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        backgroundColor = .clear
-        isOpaque = false
-        hasShadow = true
-        isFloatingPanel = true
-        ignoresMouseEvents = true
-        level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 3)
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        isReleasedWhenClosed = false
-
-        let visual = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        visual.material = .hudWindow
-        visual.blendingMode = .behindWindow
-        visual.state = .active
-        visual.wantsLayer = true
-        visual.layer?.cornerRadius = 10
-        visual.layer?.masksToBounds = true
-        visual.layer?.borderWidth = 1
-        visual.layer?.borderColor = (isError ? NSColor.systemRed : NSColor.systemGreen)
-            .withAlphaComponent(0.6).cgColor
-
-        let label = NSTextField(labelWithString: message)
-        label.font = .systemFont(ofSize: 12, weight: .semibold)
-        label.textColor = isError ? .systemRed : .labelColor
-        label.alignment = .center
-        label.lineBreakMode = .byTruncatingMiddle
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        visual.addSubview(label)
-        contentView = visual
-
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 14),
-            label.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -14),
-            label.centerYAnchor.constraint(equalTo: visual.centerYAnchor),
-        ])
-    }
-
-    func showBriefly(seconds: TimeInterval = 3.0) {
-        orderFrontRegardless()
-        let work = DispatchWorkItem { [weak self] in self?.dismiss() }
-        dismissWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
-    }
-
-    func dismiss() {
-        dismissWork?.cancel()
-        dismissWork = nil
-        orderOut(nil)
-    }
 }

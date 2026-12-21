@@ -10,11 +10,11 @@ final class HotkeyCenter {
         case highlight = 2
     }
 
-    static let defaultLassoKeyCode: UInt32 = 27        // kVK_ANSI_Minus ('-')
-    static let defaultLassoModifiers: UInt32 = UInt32(cmdKey | shiftKey)
+    static let defaultLassoKeyCode: UInt32 = 18        // kVK_ANSI_1 ('1')
+    static let defaultLassoModifiers: UInt32 = UInt32(controlKey | cmdKey)
 
-    static let defaultHighlightKeyCode: UInt32 = 4     // kVK_ANSI_H ('H')
-    static let defaultHighlightModifiers: UInt32 = UInt32(cmdKey | shiftKey)
+    static let defaultHighlightKeyCode: UInt32 = 19    // kVK_ANSI_2 ('2')
+    static let defaultHighlightModifiers: UInt32 = UInt32(controlKey | cmdKey)
 
     fileprivate static let signature: OSType = 0x4E495453 // 'NITS'
 

@@ -25,14 +25,14 @@ make smoke      # launch-and-quit smoke test
 ## Workflow
 
 1. Launch **Nits** (`open -a Nits`, or pass a custom folder: `open -a Nits --args --output /path/to/nits-found`).
-2. Press a global hotkey from any app (both customizable in the main window):
-   - **`⌘⇧-`** — **Lasso** (red freehand lasso)
-   - **`⌘⇧H`** — **Highlight** (coarse yellow text highlighter)
+2. Press a global hotkey from any app (both customizable under **Settings & Saved Nits**):
+   - **`⌃⌘1`** (`Ctrl + Cmd + 1`) — **Lasso** (red freehand lasso)
+   - **`⌃⌘2`** (`Ctrl + Cmd + 2`) — **Highlight** (coarse yellow text highlighter)
 3. Drag to draw a lasso or highlight. Each stroke **captures its own screenshot immediately** (the target **Window** by default, or **Desktop** via the dropdown) and appends it downward into the current nit's list inside the single Nits window.
-4. Pick a **quick default message** (e.g. `"Delete this."`, `"Fix typo"`, `"Rewrite / tighten"`, `"Fix layout"`, `"Make clearer"` — customizable under **Settings & Saved Nits**), record an on-device voice note, or type a custom note.
-   - Set **Default:** to auto-stamp every new lasso/highlight without popping up the note editor.
+4. Edit notes right inside the **right-side drawer** — click a preset button (e.g. `"Delete this."`, `"Fix typo"`, …), record an on-device voice note, or type directly in the text box.
+   - Set **Default:** to auto-stamp every new lasso/highlight without opening the drawer.
 5. Scroll, switch tabs, or switch apps — the **Nits window floats on top** until you click **Save Nit** (or **Discard**).
-   - Click any mark in the list to extend a **right-side screenshot preview drawer** with **Edit Note / Voice**, **Delete Mark**, and a **`«`** button to collapse the drawer.
+   - Click any mark in the list (or **Overall Note**) to inspect/edit it in the right-side drawer, delete marks, or click **`«`** to collapse the drawer.
 6. Click **Save Nit** to write the nit into `nits-found/` and auto-copy the folder path to your clipboard (or use **Copy Folder Path** / **Copy Latest Nit** anytime).
 
 ## Output (`nits-found/`)

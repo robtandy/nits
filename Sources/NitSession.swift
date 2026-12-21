@@ -3,23 +3,22 @@ import CoreGraphics
 import Foundation
 
 /// Owns the active in-progress nit state (marks, overall note, capture scope,
-/// default stamp, temporary full-screen drawing canvas, and note editor panel)
-/// and notifies `AppController` so the single unified Nits window stays in sync.
+/// default stamp, and temporary full-screen drawing canvas) and notifies
+/// `AppController` so the single unified Nits window + drawer stays in sync.
 final class NitSession: NSObject {
 
     var onStateChanged: (() -> Void)?
+    var onMarkCaptured: ((_ mark: CapturedMark, _ shouldOpenEditor: Bool) -> Void)?
     var onSaved: ((NitStore.SavedNitResult) -> Void)?
     var onError: ((String) -> Void)?
 
     private var canvases: [CGDirectDisplayID: (window: DrawingCanvasWindow, view: DrawingCanvasView, screen: NSScreen)] = [:]
-    private var notePanel: NoteEditorPanel?
 
     private(set) var marks: [CapturedMark] = []
     private(set) var drawingTool: AnnotationKind? = nil
     private(set) var busyStatus: String? = nil
     var captureScope: CaptureScope = .window
     var defaultStamp: String? = nil
-    var presets: [String] = PresetMessages.builtInDefaults
 
     let overallNote = NoteAttachment()
 
@@ -53,9 +52,6 @@ final class NitSession: NSObject {
     }
 
     private func startDrawing(tool: AnnotationKind) {
-        notePanel?.finishAndClose()
-        notePanel = nil
-
         drawingTool = tool
 
         let mouseLocation = NSEvent.mouseLocation
@@ -111,13 +107,6 @@ final class NitSession: NSObject {
         stopDrawing()
         onStateChanged?()
 
-        let strokeAnchorGlobal: NSPoint
-        if let first = points.first {
-            strokeAnchorGlobal = NSPoint(x: screen.frame.minX + first.x, y: screen.frame.minY + first.y)
-        } else {
-            strokeAnchorGlobal = NSPoint(x: screen.frame.midX, y: screen.frame.midY)
-        }
-
         let scope = captureScope
         let stamp = defaultStamp
 
@@ -152,10 +141,7 @@ final class NitSession: NSObject {
                 self.marks.append(mark)
                 self.busyStatus = nil
                 self.onStateChanged?()
-
-                if stamp == nil {
-                    self.openNoteEditorForMark(id: mark.id, anchor: strokeAnchorGlobal, screen: screen)
-                }
+                self.onMarkCaptured?(mark, stamp == nil)
             } catch {
                 self.busyStatus = nil
                 self.onStateChanged?()
@@ -182,7 +168,7 @@ final class NitSession: NSObject {
         return false
     }
 
-    // MARK: - Marks, Note Editing, Discard & Save
+    // MARK: - Marks, Discard & Save
 
     func deleteMark(id: String) {
         guard let idx = marks.firstIndex(where: { $0.id == id }) else { return }
@@ -194,8 +180,6 @@ final class NitSession: NSObject {
     func discardCurrentNit() {
         guard !isBusy else { return }
         stopDrawing()
-        notePanel?.finishAndClose()
-        notePanel = nil
         overallNote.clearAudio()
         overallNote.textNote = ""
         for m in marks { m.note.clearAudio() }
@@ -203,67 +187,9 @@ final class NitSession: NSObject {
         onStateChanged?()
     }
 
-    func openNoteEditorForMark(id: String, anchor: NSPoint?, screen: NSScreen?) {
-        notePanel?.finishAndClose()
-        notePanel = nil
-
-        guard let idx = marks.firstIndex(where: { $0.id == id }) else { return }
-        let mark = marks[idx]
-        let number = idx + 1
-        let targetScreen = screen ?? activeScreen
-        let targetAnchor = anchor ?? NSPoint(x: targetScreen.frame.midX, y: targetScreen.frame.midY)
-
-        let panel = NoteEditorPanel(
-            title: "Mark #\(number) · \(mark.kind.displayName) Note",
-            attachment: mark.note,
-            presets: presets,
-            deleteButtonTitle: "Delete \(mark.kind.displayName)",
-            anchorPoint: targetAnchor,
-            on: targetScreen
-        )
-        panel.onChange = { [weak self] in self?.onStateChanged?() }
-        panel.onDeleteRegion = { [weak self] in
-            self?.notePanel = nil
-            self?.deleteMark(id: mark.id)
-        }
-        panel.onClose = { [weak self] in
-            self?.notePanel = nil
-            self?.onStateChanged?()
-        }
-        notePanel = panel
-        panel.makeKeyAndOrderFront(nil)
-        panel.focusTextField()
-    }
-
-    func openOverallNoteEditor(near anchor: NSPoint?, on screen: NSScreen?) {
-        notePanel?.finishAndClose()
-        notePanel = nil
-
-        let targetScreen = screen ?? activeScreen
-        let targetAnchor = anchor ?? NSPoint(x: targetScreen.frame.midX, y: targetScreen.frame.midY)
-        let panel = NoteEditorPanel(
-            title: "Overall Nit Note",
-            attachment: overallNote,
-            presets: presets,
-            deleteButtonTitle: nil,
-            anchorPoint: targetAnchor,
-            on: targetScreen
-        )
-        panel.onChange = { [weak self] in self?.onStateChanged?() }
-        panel.onClose = { [weak self] in
-            self?.notePanel = nil
-            self?.onStateChanged?()
-        }
-        notePanel = panel
-        panel.makeKeyAndOrderFront(nil)
-        panel.focusTextField()
-    }
-
     func saveNit(to outputDirectory: URL) {
         guard !isBusy else { return }
         stopDrawing()
-        notePanel?.finishAndClose()
-        notePanel = nil
 
         busyStatus = anyTranscribing ? "Finishing STT…" : "Saving…"
         onStateChanged?()

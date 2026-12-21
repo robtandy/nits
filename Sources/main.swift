@@ -97,17 +97,17 @@ enum MainMenu {
         let lassoItem = actionsMenu.addItem(
             withTitle: "Lasso Screen",
             action: #selector(AppController.triggerLassoAction),
-            keyEquivalent: "-"
+            keyEquivalent: "1"
         )
-        lassoItem.keyEquivalentModifierMask = [.command, .shift]
+        lassoItem.keyEquivalentModifierMask = [.control, .command]
         lassoItem.target = controller
 
         let highlightItem = actionsMenu.addItem(
             withTitle: "Highlight Text",
             action: #selector(AppController.triggerHighlightAction),
-            keyEquivalent: "h"
+            keyEquivalent: "2"
         )
-        highlightItem.keyEquivalentModifierMask = [.command, .shift]
+        highlightItem.keyEquivalentModifierMask = [.control, .command]
         highlightItem.target = controller
 
         let copyFolderItem = actionsMenu.addItem(
