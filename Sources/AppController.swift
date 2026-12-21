@@ -97,8 +97,6 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private let previewImageView = NSImageView()
     private let presetRowsContainer = NSStackView()
     private let recordButton = NSButton(title: "● Record", target: nil, action: nil)
-    private let playButton = NSButton(title: "▶ Play", target: nil, action: nil)
-    private let deleteAudioButton = NSButton(title: "Delete Audio", target: nil, action: nil)
     private let voiceFeedbackLabel = NSTextField(wrappingLabelWithString: "")
     private let noteTextView = NSTextView()
     private let deleteMarkButton = NSButton(title: "Delete", target: nil, action: nil)
@@ -676,16 +674,6 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         recordButton.target = self
         recordButton.action = #selector(toggleRecordAction)
 
-        playButton.bezelStyle = .rounded
-        playButton.controlSize = .small
-        playButton.target = self
-        playButton.action = #selector(togglePlayAction)
-
-        deleteAudioButton.bezelStyle = .rounded
-        deleteAudioButton.controlSize = .small
-        deleteAudioButton.target = self
-        deleteAudioButton.action = #selector(deleteAudioAction)
-
         deleteMarkButton.bezelStyle = .rounded
         deleteMarkButton.controlSize = .small
         deleteMarkButton.contentTintColor = .systemRed
@@ -694,7 +682,7 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
         let voiceSpacer = NSView()
         voiceSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let voiceRow = NSStackView(views: [recordButton, playButton, deleteAudioButton, voiceSpacer, deleteMarkButton])
+        let voiceRow = NSStackView(views: [recordButton, voiceSpacer, deleteMarkButton])
         voiceRow.orientation = .horizontal
         voiceRow.alignment = .centerY
         voiceRow.spacing = 6
@@ -879,7 +867,6 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private func setSelectedMark(_ markID: String?, animated: Bool, focusText: Bool = false) {
         if selectedMarkID != markID {
             stopActiveRecordingIfNeeded()
-            voiceRecorder.stopPlayback()
         }
         selectedMarkID = markID
         let open = (markID != nil)
@@ -923,16 +910,10 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             let sec = Int(voiceRecorder.elapsedRecordingTime)
             recordButton.title = String(format: "■ Stop (%d:%02d)", sec / 60, sec % 60)
             recordButton.contentTintColor = .systemRed
-            playButton.isHidden = true
-            deleteAudioButton.isHidden = true
             voiceFeedbackLabel.isHidden = true
         } else {
-            let hasAudio = attachment.audioURL != nil
-            recordButton.title = hasAudio ? "● Re-record" : "● Record"
+            recordButton.title = "● Record"
             recordButton.contentTintColor = nil
-            playButton.isHidden = !hasAudio
-            playButton.title = voiceRecorder.isPlaying ? "■ Stop" : "▶ Play"
-            deleteAudioButton.isHidden = !hasAudio
 
             if attachment.isTranscribing {
                 voiceFeedbackLabel.stringValue = transcriptionStatusText ?? "Transcribing…"
@@ -1052,8 +1033,12 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
                 }
             },
             completion: { [weak self] text, error in
+                // Temp WAV is no longer needed once transcribed into the text box
+                try? FileManager.default.removeItem(at: url)
                 guard let self else { return }
                 guard targetAtt.audioURL == url else { return }
+                targetAtt.audioURL = nil
+                targetAtt.audioDuration = 0
                 targetAtt.isTranscribing = false
                 targetAtt.transcript = text
                 targetAtt.transcriptError = error
@@ -1069,23 +1054,6 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
                 self.syncUIWithSession()
             }
         )
-    }
-
-    @objc private func togglePlayAction() {
-        guard let (_, mark) = activeMark(), let url = mark.note.audioURL else { return }
-        let playing = voiceRecorder.togglePlayback(url: url) { [weak self] in
-            if let att = self?.activeMark()?.mark.note {
-                self?.syncNoteWidgets(for: att)
-            }
-        }
-        playButton.title = playing ? "■ Stop" : "▶ Play"
-    }
-
-    @objc private func deleteAudioAction() {
-        guard let (_, mark) = activeMark() else { return }
-        voiceRecorder.stopPlayback()
-        mark.note.clearAudio()
-        syncUIWithSession()
     }
 
     // MARK: - Presets List Management & Text Editing
@@ -1316,7 +1284,6 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
 
     @objc private func saveNitAction() {
         stopActiveRecordingIfNeeded()
-        voiceRecorder.stopPlayback()
         session.saveNit(to: outputDirectory)
     }
 
@@ -1328,7 +1295,6 @@ final class AppController: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     @objc private func deleteSelectedMarkAction() {
         guard let selID = selectedMarkID else { return }
         stopActiveRecordingIfNeeded()
-        voiceRecorder.stopPlayback()
         let oldIndex = session.marks.firstIndex(where: { $0.id == selID })
         session.deleteMark(id: selID)
         if session.marks.isEmpty {

@@ -44,12 +44,10 @@ nits-found/
 ├── README.md                  # Agent guide explaining how to interpret this directory
 └── 001-20261203-113000/
     ├── README.md              # Agent guide for this individual nit directory
-    ├── nit.md                 # Overall note + numbered marks, screenshots, transcripts, notes, bounds
+    ├── nit.md                 # Numbered marks, screenshots, notes, bounds
     ├── nit.json               # Full structured metadata
     ├── mark-01-lasso.png      # Individual window/desktop screenshot for Mark 1
-    ├── mark-02-highlight.png  # Individual window/desktop screenshot for Mark 2
-    ├── audio-overall.wav      # (optional)
-    └── audio-mark-01.wav      # (optional)
+    └── mark-02-highlight.png  # Individual window/desktop screenshot for Mark 2
 ```
 
 ## Permissions & Voice Transcription

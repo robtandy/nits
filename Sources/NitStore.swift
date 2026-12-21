@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// Atomic persistence for captured nits in `<outputDir>/NNN-YYYYMMDD-HHMMSS/`
-/// plus an auto-generated `<outputDir>/README.md` for coding agents.
+/// plus an auto-generated `README.md` in both `<outputDir>/` and each nit directory.
 enum NitStore {
 
     struct SavedNitResult {
@@ -24,13 +24,6 @@ enum NitStore {
             let x: Double
             let y: Double
         }
-        struct Overall: Codable {
-            let textNote: String
-            let audioFile: String?
-            let audioDurationSeconds: Double?
-            let transcript: String
-            let transcriptError: String?
-        }
         struct Mark: Codable {
             let id: String
             let number: Int
@@ -44,10 +37,6 @@ enum NitStore {
             let heightPoints: Int
             let scale: Double
             let textNote: String
-            let audioFile: String?
-            let audioDurationSeconds: Double?
-            let transcript: String
-            let transcriptError: String?
             let bounds: Bounds
             let points: [Point]
         }
@@ -56,14 +45,12 @@ enum NitStore {
             let markdown: String
             let json: String
             let screenshots: [String]
-            let audio: [String]
         }
 
         let id: String
         let createdAt: String
         let lassoCount: Int
         let highlightCount: Int
-        let overall: Overall
         let marks: [Mark]
         let files: Files
     }
@@ -71,7 +58,7 @@ enum NitStore {
     static let directoryReadmeContent = """
     # nits-found
 
-    This directory was created by **[Nits](https://github.com/robtandy/nits)**, a macOS screen-annotation app for capturing visual nits (lassos and coarse text highlights with voice/text/preset notes) to hand off to coding agents.
+    This directory was created by **[Nits](https://github.com/robtandy/nits)**, a macOS screen-annotation app for capturing visual nits (lassos and coarse text highlights with quick/voice-transcribed/typed notes) to hand off to coding agents.
 
     ## Directory layout
 
@@ -82,39 +69,33 @@ enum NitStore {
     ├── README.md                  # This file
     ├── 001-YYYYMMDD-HHMMSS/
     │   ├── README.md              # Agent instructions for this nit directory
-    │   ├── nit.md                 # Start here: overall note + numbered marks, screenshots, transcripts, notes
+    │   ├── nit.md                 # Start here: numbered marks, screenshots, notes, coordinates
     │   ├── nit.json               # Full structured metadata
     │   ├── mark-01-lasso.png      # Individual window or desktop screenshot for Mark 1 (red lasso)
-    │   ├── mark-02-highlight.png  # Individual window or desktop screenshot for Mark 2 (yellow highlight)
-    │   ├── audio-overall.wav      # Optional overall voice recording
-    │   └── audio-mark-01.wav      # Optional per-mark voice recording(s)
+    │   └── mark-02-highlight.png  # Individual window or desktop screenshot for Mark 2 (yellow highlight)
     └── 002-YYYYMMDD-HHMMSS/
         └── ...
     ```
 
     ## How to interpret this directory (for coding agents)
 
-    1. **Read `nit.md` first** inside each `NNN-*/` folder. It lists:
-       - Any **Overall Note** (voice transcript and/or typed note).
-       - Each numbered **`### Mark N (Lasso)`** or **`### Mark N (Highlight)`** with its own dedicated screenshot filename, captured window/app/desktop context, voice transcript, typed/default note (e.g. `"Delete this."`), and top-left point bounds.
+    1. **Read `nit.md` first** inside each `NNN-*/` folder. It lists each numbered **`### Mark N (Lasso)`** or **`### Mark N (Highlight)`** with its own dedicated screenshot filename, captured window/app/desktop context, note, and top-left point bounds.
     2. **Inspect each mark's screenshot** (`mark-01-lasso.png`, `mark-02-highlight.png`, …) alongside its section in `nit.md`. Because every lasso or highlight captures its own screenshot at the moment it was drawn, a single nit can span multiple scroll positions, tabs, or windows.
     3. **Use `nit.json`** if you need exact stroke coordinates or structured bounds.
-    4. **Ignore `.wav` files** unless a transcript appears unclear or failed speech recognition.
-    5. **Apply the requested edits** to the relevant source files and summarize what you changed per nit ID.
+    4. **Apply the requested edits** to the relevant source files and summarize what you changed per nit ID.
     """
 
     static func nitReadmeContent(nitID: String) -> String {
         """
         # Nit \(nitID)
 
-        This directory was created by **[Nits](https://github.com/robtandy/nits)** and contains a single captured visual nit (annotated screenshots plus voice transcripts and/or quick notes) intended for a coding agent.
+        This directory was created by **[Nits](https://github.com/robtandy/nits)** and contains a single captured visual nit (annotated screenshots plus notes) intended for a coding agent.
 
         ## Files in this directory
 
-        - **`nit.md`** — Start here. Contains any overall note plus each numbered mark (`### Mark 1 (Lasso)`, `### Mark 2 (Highlight)`, …) with its screenshot filename, window/app context, voice transcript, typed/default note, and coordinates.
+        - **`nit.md`** — Start here. Lists each numbered mark (`### Mark 1 (Lasso)`, `### Mark 2 (Highlight)`, …) with its screenshot filename, window/app context, note, and coordinates.
         - **`mark-NN-lasso.png` / `mark-NN-highlight.png`** — Individual Retina screenshots captured at the moment each mark was drawn. Red lassos (red numbered badges) circle UI areas; coarse yellow strokes (amber numbered badges) highlight text spans.
         - **`nit.json`** — Machine-readable metadata (exact stroke points, top-left bounds, window/app names, and file references).
-        - **`audio-*.wav`** *(optional)* — Raw 16 kHz mono recordings backing any voice transcripts (only needed if a transcript looks unclear or failed recognition).
 
         ## Instructions for coding agents
 
@@ -135,8 +116,8 @@ enum NitStore {
         if !fm.fileExists(atPath: readmeURL.path) {
             try directoryReadmeContent.write(to: readmeURL, atomically: true, encoding: .utf8)
         } else if let existing = try? String(contentsOf: readmeURL, encoding: .utf8),
-                  existing.contains("issue.md") && existing.contains("# nits-found") {
-            // Upgrade auto-generated README from earlier issue.md naming
+                  (existing.contains("issue.md") || existing.contains("audio-overall.wav"))
+                    && existing.contains("# nits-found") {
             try directoryReadmeContent.write(to: readmeURL, atomically: true, encoding: .utf8)
         }
     }
@@ -185,23 +166,6 @@ enum NitStore {
 
         do {
             var screenshotNames: [String] = []
-            var audioNames: [String] = []
-
-            var overallAudioFile: String?
-            if let srcAudio = overall.audioURL, fm.fileExists(atPath: srcAudio.path) {
-                let fname = "audio-overall.wav"
-                try fm.copyItem(at: srcAudio, to: tmpDir.appendingPathComponent(fname))
-                overallAudioFile = fname
-                audioNames.append(fname)
-            }
-            let overallRecord = JSONRecord.Overall(
-                textNote: overall.textNote.trimmingCharacters(in: .whitespacesAndNewlines),
-                audioFile: overallAudioFile,
-                audioDurationSeconds: overallAudioFile != nil ? (overall.audioDuration * 100).rounded() / 100 : nil,
-                transcript: overall.transcript.trimmingCharacters(in: .whitespacesAndNewlines),
-                transcriptError: overall.transcriptError
-            )
-
             var markRecords: [JSONRecord.Mark] = []
             var lassoCount = 0
             var highlightCount = 0
@@ -215,14 +179,6 @@ enum NitStore {
                 let pngData = try ScreenCapture.encodePNG(annotated)
                 try pngData.write(to: tmpDir.appendingPathComponent(shotName), options: .atomic)
                 screenshotNames.append(shotName)
-
-                var audioFile: String?
-                if let srcAudio = mark.note.audioURL, fm.fileExists(atPath: srcAudio.path) {
-                    let fname = String(format: "audio-mark-%02d.wav", number)
-                    try fm.copyItem(at: srcAudio, to: tmpDir.appendingPathComponent(fname))
-                    audioFile = fname
-                    audioNames.append(fname)
-                }
 
                 let tl = mark.topLeftBounds
                 let pts = mark.localPoints.map { p in
@@ -246,10 +202,6 @@ enum NitStore {
                         heightPoints: Int(round(mark.captureSizePoints.height)),
                         scale: Double(mark.scale),
                         textNote: mark.note.textNote.trimmingCharacters(in: .whitespacesAndNewlines),
-                        audioFile: audioFile,
-                        audioDurationSeconds: audioFile != nil ? (mark.note.audioDuration * 100).rounded() / 100 : nil,
-                        transcript: mark.note.transcript.trimmingCharacters(in: .whitespacesAndNewlines),
-                        transcriptError: mark.note.transcriptError,
                         bounds: JSONRecord.Bounds(
                             minX: Int(round(tl.minX)),
                             minY: Int(round(tl.minY)),
@@ -270,14 +222,12 @@ enum NitStore {
                 createdAt: createdAt,
                 lassoCount: lassoCount,
                 highlightCount: highlightCount,
-                overall: overallRecord,
                 marks: markRecords,
                 files: JSONRecord.Files(
                     readme: "README.md",
                     markdown: "nit.md",
                     json: "nit.json",
-                    screenshots: screenshotNames,
-                    audio: audioNames
+                    screenshots: screenshotNames
                 )
             )
 
@@ -324,28 +274,6 @@ enum NitStore {
         lines.append("- **Created:** `\(record.createdAt)`")
         lines.append("- **Inventory:** \(record.lassoCount) lasso(s), \(record.highlightCount) highlight(s)")
 
-        let ov = record.overall
-        if !ov.transcript.isEmpty || !ov.textNote.isEmpty || ov.audioFile != nil || ov.transcriptError != nil {
-            lines.append("")
-            lines.append("## Overall Note")
-            lines.append("")
-            if !ov.textNote.isEmpty {
-                let label = ov.audioFile.map { "**Note** (from `\($0)`):" } ?? "**Note:**"
-                lines.append(label)
-                lines.append(quoteBlock(ov.textNote))
-                lines.append("")
-            } else if !ov.transcript.isEmpty {
-                let label = ov.audioFile.map { "**Voice transcript** (`\($0)`):" } ?? "**Voice transcript:**"
-                lines.append(label)
-                lines.append(quoteBlock(ov.transcript))
-                lines.append("")
-            } else if let af = ov.audioFile {
-                let suffix = ov.transcriptError.map { " — transcription note: \($0)" } ?? " — (empty transcript)"
-                lines.append("**Voice audio:** `\(af)`\(suffix)")
-                lines.append("")
-            }
-        }
-
         if !record.marks.isEmpty {
             lines.append("")
             lines.append("## Marks")
@@ -371,26 +299,10 @@ enum NitStore {
                 }
 
                 if !m.textNote.isEmpty {
-                    let label = m.audioFile.map { "- **Note** (`\($0)`):" } ?? "- **Note:**"
-                    lines.append(label)
+                    lines.append("- **Note:**")
                     for q in quoteBlock(m.textNote).split(separator: "\n", omittingEmptySubsequences: false) {
                         lines.append("  \(q)")
                     }
-                    if !m.transcript.isEmpty && !m.textNote.contains(m.transcript) {
-                        lines.append("- **Voice transcript:**")
-                        for q in quoteBlock(m.transcript).split(separator: "\n", omittingEmptySubsequences: false) {
-                            lines.append("  \(q)")
-                        }
-                    }
-                } else if !m.transcript.isEmpty {
-                    let label = m.audioFile.map { "- **Voice transcript** (`\($0)`):" } ?? "- **Voice transcript:**"
-                    lines.append(label)
-                    for q in quoteBlock(m.transcript).split(separator: "\n", omittingEmptySubsequences: false) {
-                        lines.append("  \(q)")
-                    }
-                } else if let af = m.audioFile {
-                    let suffix = m.transcriptError.map { " (transcription note: \($0))" } ?? " (empty transcript)"
-                    lines.append("- **Voice audio:** `\(af)`\(suffix)")
                 } else {
                     lines.append("- *(Visual highlight only — no attached note)*")
                 }
@@ -428,12 +340,8 @@ enum NitStore {
                 continue
             }
 
-            let snippetCandidates: [String] = [
-                record.overall.transcript,
-                record.overall.textNote,
-            ] + record.marks.flatMap { [$0.transcript, $0.textNote] }
-            let firstSnippet = snippetCandidates
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let firstSnippet = record.marks
+                .map { $0.textNote.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty } ?? "\(record.marks.count) mark(s)"
 
             results.append(
