@@ -26,6 +26,9 @@ if selfTest {
     controller.runSelfTest()
 } else {
     controller.showMainWindow()
+    if !smokeTest {
+        controller.requestStartupPermissions()
+    }
 }
 
 if smokeTest {

@@ -33,7 +33,7 @@ make smoke      # launch-and-quit smoke test
    - Set **Default:** to auto-stamp every new lasso/highlight without opening the drawer.
 5. Scroll, switch tabs, or switch apps — the **Nits window floats on top** until you click **Save Nit** (or **Discard**).
    - Click any mark in the list (or **Overall Note**) to inspect/edit it in the right-side drawer, delete marks, or click **`«`** to collapse the drawer.
-6. Click **Save Nit** to write the nit into `nits-found/` and auto-copy the folder path to your clipboard (or use **Copy Folder Path** / **Copy Latest Nit** anytime).
+6. Click **Save & Copy Folder Path** (`⌘S`) to write the nit into `nits-found/NNN-YYYYMMDD-HHMMSS/`, copy its folder path to your clipboard, and quit Nits cleanly.
 
 ## Output (`nits-found/`)
 

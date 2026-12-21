@@ -1,6 +1,9 @@
 import AppKit
+import AVFoundation
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
+import Speech
 
 /// Single unified native macOS window + menu bar item + dual global hotkeys.
 ///
@@ -1183,6 +1186,57 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
+    /// Checks and requests Screen Recording and Microphone permissions up front at startup
+    /// (plus Speech Recognition only if bundled/system whisper-cli isn't present).
+    func requestStartupPermissions() {
+        // 1. Microphone
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                if !granted {
+                    DispatchQueue.main.async {
+                        self?.showError(
+                            "Microphone permission is denied. Enable Nits in System Settings → Privacy & Security → Microphone.",
+                            showPrivacy: true
+                        )
+                    }
+                }
+            }
+        case .denied, .restricted:
+            showError(
+                "Microphone permission is denied. Enable Nits in System Settings → Privacy & Security → Microphone.",
+                showPrivacy: true
+            )
+        case .authorized:
+            break
+        @unknown default:
+            break
+        }
+
+        // 2. Speech Recognition (only if bundled/system whisper-cli is unavailable)
+        if VoiceNoteRecorder.findWhisperBinary() == nil {
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { _ in }
+            }
+        }
+
+        // 3. Screen Recording
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+            Task { @MainActor [weak self] in
+                do {
+                    _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    self?.clearError()
+                } catch {
+                    self?.showError(
+                        "Screen Recording permission is required. Enable Nits in System Settings → Privacy & Security → Screen & System Audio Recording, then relaunch.",
+                        showPrivacy: true
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Session Callbacks
 
     private func handleMarkCaptured(_ mark: CapturedMark, shouldOpenEditor: Bool) {
@@ -1202,9 +1256,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func handleNitSaved(_ result: NitStore.SavedNitResult) {
         clearError()
-        setSelectedMark(nil, animated: true)
-        reloadSavedNits()
         copyToClipboard(result.directoryURL.path)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            NSApp.terminate(nil)
+        }
     }
 
     private func handleSessionError(_ message: String) {
