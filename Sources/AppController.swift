@@ -19,7 +19,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         static let lassoHotkeyModifiers = "annotateHotkeyModifiers"
         static let highlightHotkeyCode = "highlightHotkeyCode"
         static let highlightHotkeyModifiers = "highlightHotkeyModifiers"
-        static let autoCopy = "autoCopyPathOnSave"
     }
 
     private let mainColumnWidth: CGFloat = 395
@@ -45,7 +44,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var lassoHotkeyModifiers: UInt32
     private var highlightHotkeyCode: UInt32
     private var highlightHotkeyModifiers: UInt32
-    private var autoCopyOnSave: Bool
     private var presets: [String]
 
     // UI state
@@ -67,13 +65,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let highlightButton = NSButton(title: "Highlight", target: nil, action: nil)
     private let scopePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let stampPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let saveButton = NSButton(title: "Save", target: nil, action: nil)
+    private let saveButton = NSButton(title: "Save & Copy Folder Path", target: nil, action: nil)
 
     private let marksTableView = NSTableView()
     private let marksScrollView = NSScrollView()
-
-    private let copyFolderButton = NSButton(title: "Copy Folder Path", target: nil, action: nil)
-    private let copyLatestButton = NSButton(title: "Copy Latest Nit", target: nil, action: nil)
 
     // Collapsible Settings
     private let settingsToggleButton = NSButton(title: "Settings", target: nil, action: nil)
@@ -81,7 +76,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let folderPathLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton(title: "Choose…", target: nil, action: nil)
     private let revealFolderButton = NSButton(title: "Reveal", target: nil, action: nil)
-    private let autoCopyCheckbox = NSButton(checkboxWithTitle: "Auto-copy folder path after saving", target: nil, action: nil)
     private let lassoHotkeyButton = NSButton(title: "", target: nil, action: nil)
     private let highlightHotkeyButton = NSButton(title: "", target: nil, action: nil)
     private let resetHotkeysButton = NSButton(title: "Reset", target: nil, action: nil)
@@ -131,12 +125,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         } else {
             self.highlightHotkeyCode = HotkeyCenter.defaultHighlightKeyCode
             self.highlightHotkeyModifiers = HotkeyCenter.defaultHighlightModifiers
-        }
-
-        if defaults.object(forKey: DefaultsKeys.autoCopy) != nil {
-            self.autoCopyOnSave = defaults.bool(forKey: DefaultsKeys.autoCopy)
-        } else {
-            self.autoCopyOnSave = true
         }
 
         self.presets = PresetMessages.load()
@@ -367,7 +355,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         toolsRow.distribution = .fillEqually
         toolsRow.spacing = 8
 
-        // 2. Capture + Default + Save (single clean row)
+        // 2. Capture + Default dropdowns
         let captureLabel = NSTextField(labelWithString: "Capture:")
         captureLabel.font = .systemFont(ofSize: 11, weight: .medium)
         captureLabel.textColor = .secondaryLabelColor
@@ -388,21 +376,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         stampPopup.target = self
         stampPopup.action = #selector(stampChangedAction)
 
-        saveButton.bezelStyle = .rounded
-        saveButton.controlSize = .small
-        saveButton.font = .systemFont(ofSize: 11, weight: .semibold)
-        saveButton.keyEquivalent = "s"
-        saveButton.keyEquivalentModifierMask = [.command]
-        saveButton.target = self
-        saveButton.action = #selector(saveNitAction)
-
-        let rowSpacer = NSView()
-        rowSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let optionsRow = NSStackView(views: [captureLabel, scopePopup, defaultLabel, stampPopup, rowSpacer, saveButton])
+        let optionsRow = NSStackView(views: [captureLabel, scopePopup, defaultLabel, stampPopup])
         optionsRow.orientation = .horizontal
         optionsRow.alignment = .centerY
-        optionsRow.spacing = 5
+        optionsRow.spacing = 6
 
         // 3. Downward-extending Marks List (appears as soon as marks are added)
         let markCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("CurrentMarkCol"))
@@ -424,21 +401,14 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         marksScrollHeightConstraint = mhc
         mhc.isActive = true
 
-        // 4. Copy Path buttons
-        copyFolderButton.bezelStyle = .rounded
-        copyFolderButton.controlSize = .regular
-        copyFolderButton.target = self
-        copyFolderButton.action = #selector(copyFolderPathAction)
-
-        copyLatestButton.bezelStyle = .rounded
-        copyLatestButton.controlSize = .regular
-        copyLatestButton.target = self
-        copyLatestButton.action = #selector(copyLatestNitAction)
-
-        let copyRow = NSStackView(views: [copyFolderButton, copyLatestButton])
-        copyRow.orientation = .horizontal
-        copyRow.distribution = .fillEqually
-        copyRow.spacing = 8
+        // 4. Primary Save & Copy Folder Path button
+        saveButton.bezelStyle = .rounded
+        saveButton.controlSize = .large
+        saveButton.font = .systemFont(ofSize: 12, weight: .semibold)
+        saveButton.keyEquivalent = "s"
+        saveButton.keyEquivalentModifierMask = [.command]
+        saveButton.target = self
+        saveButton.action = #selector(saveNitAction)
 
         // 5. Collapsible Settings disclosure
         settingsToggleButton.bezelStyle = .inline
@@ -480,7 +450,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             optionsRow,
             marksScrollView,
             sep1,
-            copyRow,
+            saveButton,
             sep2,
             settingsToggleButton,
             settingsContainer,
@@ -494,10 +464,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         NSLayoutConstraint.activate([
             toolsRow.widthAnchor.constraint(equalToConstant: contentWidth),
             optionsRow.widthAnchor.constraint(equalToConstant: contentWidth),
-            stampPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 108),
+            stampPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 165),
             marksScrollView.widthAnchor.constraint(equalToConstant: contentWidth),
             sep1.widthAnchor.constraint(equalToConstant: contentWidth),
-            copyRow.widthAnchor.constraint(equalToConstant: contentWidth),
+            saveButton.widthAnchor.constraint(equalToConstant: contentWidth),
             sep2.widthAnchor.constraint(equalToConstant: contentWidth),
             settingsContainer.widthAnchor.constraint(equalToConstant: contentWidth),
             errorLabel.widthAnchor.constraint(equalToConstant: contentWidth),
@@ -531,11 +501,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         folderRow.orientation = .horizontal
         folderRow.alignment = .centerY
         folderRow.spacing = 6
-
-        autoCopyCheckbox.state = autoCopyOnSave ? .on : .off
-        autoCopyCheckbox.font = .systemFont(ofSize: 11)
-        autoCopyCheckbox.target = self
-        autoCopyCheckbox.action = #selector(autoCopyToggled)
 
         // Hotkeys row with Reset button right beside them
         let lLabel = NSTextField(labelWithString: "Lasso:")
@@ -617,7 +582,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         settingsContainer.alignment = .leading
         settingsContainer.spacing = 7
         settingsContainer.translatesAutoresizingMaskIntoConstraints = false
-        for v in [folderCaption, folderRow, autoCopyCheckbox, hotkeysRow, presetsHeaderRow, presetsScroll] as [NSView] {
+        for v in [folderCaption, folderRow, hotkeysRow, presetsHeaderRow, presetsScroll] as [NSView] {
             settingsContainer.addArrangedSubview(v)
         }
 
@@ -861,7 +826,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         scopePopup.isEnabled = !busy
         stampPopup.isEnabled = !busy
         saveButton.isEnabled = hasContent && !busy
-        saveButton.title = session.busyStatus ?? "Save"
+        saveButton.title = session.busyStatus ?? "Save & Copy Folder Path"
 
         // Keep window floating above other apps while a nit is active until Save
         if let w = window {
@@ -1198,7 +1163,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func reloadSavedNits() {
         savedNits = NitStore.listNits(in: outputDirectory)
-        copyLatestButton.isEnabled = !savedNits.isEmpty
         statusMenuCopyLatestItem?.isEnabled = !savedNits.isEmpty
     }
 
@@ -1240,9 +1204,7 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         clearError()
         setSelectedMark(nil, animated: true)
         reloadSavedNits()
-        if autoCopyOnSave {
-            copyToClipboard(outputDirectory.path)
-        }
+        copyToClipboard(result.directoryURL.path)
     }
 
     private func handleSessionError(_ message: String) {
@@ -1354,11 +1316,6 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         reloadSavedNits()
         guard let latest = savedNits.first else { return }
         copyToClipboard(latest.directoryURL.path)
-    }
-
-    @objc private func autoCopyToggled() {
-        autoCopyOnSave = (autoCopyCheckbox.state == .on)
-        UserDefaults.standard.set(autoCopyOnSave, forKey: DefaultsKeys.autoCopy)
     }
 
     @objc private func openPrivacySettingsAction() {
