@@ -616,6 +616,8 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func buildPreviewDrawer() -> NSView {
         previewDrawerContainer.translatesAutoresizingMaskIntoConstraints = false
+        previewDrawerContainer.wantsLayer = true
+        previewDrawerContainer.layer?.masksToBounds = true
         previewDrawerContainer.isHidden = true
 
         let vDivider = NSBox()
@@ -624,15 +626,19 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         previewTitleLabel.font = .systemFont(ofSize: 13, weight: .bold)
         previewTitleLabel.textColor = .labelColor
+        previewTitleLabel.lineBreakMode = .byTruncatingTail
+        previewTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         previewMetaLabel.font = .systemFont(ofSize: 11)
         previewMetaLabel.textColor = .secondaryLabelColor
         previewMetaLabel.lineBreakMode = .byTruncatingTail
+        previewMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let titleStack = NSStackView(views: [previewTitleLabel, previewMetaLabel])
         titleStack.orientation = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 1
+        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         closeDrawerButton.bezelStyle = .accessoryBarAction
         closeDrawerButton.isBordered = false
@@ -661,6 +667,10 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         previewImageView.imageScaling = .scaleProportionallyUpOrDown
         previewImageView.imageAlignment = .alignCenter
         previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        previewImageView.setContentCompressionResistancePriority(.init(1), for: .vertical)
+        previewImageView.setContentHuggingPriority(.init(1), for: .horizontal)
+        previewImageView.setContentHuggingPriority(.init(1), for: .vertical)
         imageFrame.addSubview(previewImageView)
         NSLayoutConstraint.activate([
             previewImageView.leadingAnchor.constraint(equalTo: imageFrame.leadingAnchor, constant: 6),
@@ -669,10 +679,14 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             previewImageView.bottomAnchor.constraint(equalTo: imageFrame.bottomAnchor, constant: -6),
         ])
 
+        let drawerContentWidth = previewDrawerWidth - 28
+
         previewNoteLabel.font = .systemFont(ofSize: 12)
         previewNoteLabel.textColor = .labelColor
         previewNoteLabel.maximumNumberOfLines = 3
         previewNoteLabel.lineBreakMode = .byWordWrapping
+        previewNoteLabel.preferredMaxLayoutWidth = drawerContentWidth
+        previewNoteLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         editSelectedButton.bezelStyle = .rounded
         editSelectedButton.controlSize = .small
@@ -709,15 +723,15 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             vDivider.widthAnchor.constraint(equalToConstant: 1),
 
             stack.leadingAnchor.constraint(equalTo: vDivider.trailingAnchor),
-            stack.trailingAnchor.constraint(equalTo: previewDrawerContainer.trailingAnchor),
+            stack.widthAnchor.constraint(equalToConstant: previewDrawerWidth - 1),
             stack.topAnchor.constraint(equalTo: previewDrawerContainer.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: previewDrawerContainer.bottomAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: previewDrawerContainer.bottomAnchor),
 
-            headerRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
-            imageFrame.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
-            imageFrame.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
-            previewNoteLabel.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
-            footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28),
+            headerRow.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            imageFrame.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            imageFrame.heightAnchor.constraint(equalToConstant: 230),
+            previewNoteLabel.widthAnchor.constraint(equalToConstant: drawerContentWidth),
+            footerRow.widthAnchor.constraint(equalToConstant: drawerContentWidth),
         ])
 
         return previewDrawerContainer
@@ -824,12 +838,14 @@ final class AppController: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         let targetWidth = mainColumnWidth + (isPreviewDrawerOpen ? previewDrawerWidth : 0)
 
-        // Compute ideal content height from the left column (plus a comfortable minimum if preview drawer is open)
+        // Compute ideal content height from the left column (plus comfortable fixed minimum if preview drawer is open)
         let leftView = contentView.subviews.first
         let leftFitting = leftView?.fittingSize.height ?? 260
-        let minHeightForPreview: CGFloat = isPreviewDrawerOpen ? 360 : 0
+        let minHeightForPreview: CGFloat = isPreviewDrawerOpen ? 365 : 0
         let targetContentHeight = max(leftFitting, minHeightForPreview)
 
+        w.contentMinSize = NSSize(width: targetWidth, height: targetContentHeight)
+        w.contentMaxSize = NSSize(width: targetWidth, height: targetContentHeight)
         let newFrameSize = w.frameRect(forContentRect: NSRect(x: 0, y: 0, width: targetWidth, height: targetContentHeight)).size
         let oldFrame = w.frame
 
