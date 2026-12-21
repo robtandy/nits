@@ -52,9 +52,14 @@ nits-found/
     └── audio-mark-01.wav      # (optional)
 ```
 
-## Permissions
+## Permissions & Voice Transcription
 
-On first use, macOS prompts for **Screen & System Audio Recording** (screenshots), plus **Microphone** and **Speech Recognition** if you record voice notes. If you rebuild an unsigned binary and macOS stops allowing capture, reset the grant and relaunch:
+On first use, macOS prompts for **Screen & System Audio Recording** (screenshots) and **Microphone** (voice notes).
+
+- **Local `whisper.cpp` (preferred):** If `whisper-cli` (`brew install whisper-cpp`) and a `ggml-*.bin` model (e.g. `ggml-base.en.bin` in `~/Library/Application Support/pywhispercpp/models/` or `~/.cache/whisper/`) are installed, Nits transcribes locally in ~1s — even when macOS Siri & Dictation are disabled.
+- **Apple Speech fallback:** If `whisper-cli` isn't installed, Nits falls back to macOS on-device `SFSpeechRecognizer` (requires Dictation enabled in System Settings → Keyboard).
+
+If you rebuild an unsigned binary and macOS stops allowing capture, reset the grant and relaunch:
 
 ```sh
 tccutil reset ScreenCapture com.robtandy.Nits

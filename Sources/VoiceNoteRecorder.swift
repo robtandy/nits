@@ -2,8 +2,12 @@ import AVFoundation
 import Foundation
 import Speech
 
-/// Records voice memos to 16 kHz mono PCM WAV and transcribes them via macOS
-/// Apple Speech (`SFSpeechRecognizer`, preferring on-device recognition).
+/// Records voice memos to 16 kHz mono PCM WAV and transcribes them locally.
+///
+/// Transcription order:
+/// 1. Local `whisper-cli` (from `brew install whisper-cpp`) + cached `ggml-*.bin` model
+///    — 100% offline, fast (~1s), and works even when macOS Siri & Dictation are disabled.
+/// 2. Apple `SFSpeechRecognizer` (on-device when supported) as fallback.
 final class VoiceNoteRecorder: NSObject, AVAudioPlayerDelegate {
 
     enum RecorderError: LocalizedError {
@@ -141,9 +145,159 @@ final class VoiceNoteRecorder: NSObject, AVAudioPlayerDelegate {
         DispatchQueue.main.async { cb?() }
     }
 
-    // MARK: - On-device Apple Speech Transcription
+    // MARK: - Transcription (whisper-cli preferred, Apple Speech fallback)
 
     static func transcribe(url: URL, completion: @escaping (_ text: String, _ error: String?) -> Void) {
+        if let cli = findWhisperCLI(), let model = findWhisperModel() {
+            transcribeWithWhisperCLI(cliURL: cli, modelURL: model, audioURL: url, completion: completion)
+            return
+        }
+        transcribeWithAppleSpeech(url: url, completion: completion)
+    }
+
+    // MARK: - Local whisper-cli
+
+    static func findWhisperCLI() -> URL? {
+        let fm = FileManager.default
+        if let envBin = ProcessInfo.processInfo.environment["NITS_WHISPER_CLI"],
+           !envBin.isEmpty,
+           fm.isExecutableFile(atPath: envBin) {
+            return URL(fileURLWithPath: envBin)
+        }
+        let candidates = [
+            "/opt/homebrew/bin/whisper-cli",
+            "/usr/local/bin/whisper-cli",
+            "/opt/homebrew/bin/whisper-cpp",
+            "/usr/local/bin/whisper-cpp",
+        ]
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("whisper-cli")
+                if fm.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    static func findWhisperModel() -> URL? {
+        let fm = FileManager.default
+        if let envModel = ProcessInfo.processInfo.environment["NITS_WHISPER_MODEL"], !envModel.isEmpty {
+            let expanded = (envModel as NSString).expandingTildeInPath
+            if fm.fileExists(atPath: expanded) {
+                return URL(fileURLWithPath: expanded)
+            }
+        }
+
+        let home = fm.homeDirectoryForCurrentUser
+        let searchDirs: [URL] = [
+            home.appendingPathComponent("Library/Application Support/nits/models", isDirectory: true),
+            home.appendingPathComponent("Library/Application Support/pywhispercpp/models", isDirectory: true),
+            home.appendingPathComponent(".cache/whisper", isDirectory: true),
+            home.appendingPathComponent(".cache/whisper.cpp", isDirectory: true),
+            URL(fileURLWithPath: "/opt/homebrew/share/whisper-cpp", isDirectory: true),
+            URL(fileURLWithPath: "/usr/local/share/whisper-cpp", isDirectory: true),
+        ]
+
+        // Prefer fast English models first for snappy short voice notes
+        let preferredNames = [
+            "ggml-base.en.bin",
+            "ggml-small.en.bin",
+            "ggml-tiny.en.bin",
+            "ggml-base.bin",
+            "ggml-small.bin",
+            "ggml-tiny.bin",
+            "ggml-medium.en.bin",
+            "ggml-large-v3-turbo.bin",
+        ]
+
+        for name in preferredNames {
+            for dir in searchDirs {
+                let candidate = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+
+        // Fall back to any ggml-*.bin model found
+        for dir in searchDirs {
+            if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                if let match = files.first(where: { $0.lastPathComponent.hasPrefix("ggml-") && $0.pathExtension == "bin" }) {
+                    return match
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func transcribeWithWhisperCLI(
+        cliURL: URL,
+        modelURL: URL,
+        audioURL: URL,
+        completion: @escaping (_ text: String, _ error: String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = cliURL
+            let threads = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+            proc.arguments = [
+                "-ng",
+                "-t", "\(threads)",
+                "-m", modelURL.path,
+                "-f", audioURL.path,
+                "--no-timestamps",
+                "--no-prints",
+            ]
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            do {
+                try proc.run()
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+
+                guard proc.terminationStatus == 0 else {
+                    DispatchQueue.main.async {
+                        completion("", "whisper-cli failed (exit \(proc.terminationStatus)).")
+                    }
+                    return
+                }
+
+                let raw = String(data: outData, encoding: .utf8) ?? ""
+                let cleaned = raw
+                    .replacingOccurrences(of: "[BLANK_AUDIO]", with: "")
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                DispatchQueue.main.async {
+                    completion(cleaned, nil)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion("", "whisper-cli error: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Apple Speech fallback
+
+    private static func transcribeWithAppleSpeech(
+        url: URL,
+        completion: @escaping (_ text: String, _ error: String?) -> Void
+    ) {
         let runRecognition: () -> Void = {
             let recognizer = SFSpeechRecognizer(locale: Locale.current)
                 ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -155,7 +309,7 @@ final class VoiceNoteRecorder: NSObject, AVAudioPlayerDelegate {
             }
             guard recognizer.isAvailable else {
                 DispatchQueue.main.async {
-                    completion("", "Speech recognizer is currently unavailable.")
+                    completion("", "Speech recognizer is unavailable. Enable Dictation in System Settings → Keyboard, or install whisper-cpp (`brew install whisper-cpp`).")
                 }
                 return
             }
@@ -175,9 +329,13 @@ final class VoiceNoteRecorder: NSObject, AVAudioPlayerDelegate {
                     task?.cancel()
                     task = nil
                     let msg = error.localizedDescription
-                    // Common benign "no speech detected" code -> empty transcript without scary error
-                    if msg.lowercased().contains("no speech") {
+                    let lower = msg.lowercased()
+                    if lower.contains("no speech") {
                         DispatchQueue.main.async { completion("", nil) }
+                    } else if lower.contains("siri") || lower.contains("dictation") {
+                        DispatchQueue.main.async {
+                            completion("", "Siri & Dictation are disabled. Enable Dictation in System Settings → Keyboard, or install whisper-cpp (`brew install whisper-cpp`).")
+                        }
                     } else {
                         DispatchQueue.main.async { completion("", msg) }
                     }
@@ -204,7 +362,7 @@ final class VoiceNoteRecorder: NSObject, AVAudioPlayerDelegate {
                     DispatchQueue.main.async {
                         completion(
                             "",
-                            "Speech Recognition permission denied (enable Nits in Privacy & Security → Speech Recognition)."
+                            "Speech Recognition permission denied (enable Dictation/Speech Recognition, or install whisper-cpp)."
                         )
                     }
                 }
@@ -213,7 +371,7 @@ final class VoiceNoteRecorder: NSObject, AVAudioPlayerDelegate {
             DispatchQueue.main.async {
                 completion(
                     "",
-                    "Speech Recognition permission denied (enable Nits in Privacy & Security → Speech Recognition)."
+                    "Speech Recognition permission denied (enable Dictation/Speech Recognition, or install whisper-cpp)."
                 )
             }
         @unknown default:
